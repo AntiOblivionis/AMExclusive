@@ -416,6 +416,7 @@ private:
     // restart its frame cursor without waiting on the control thread.
     std::atomic<void*> streamingEofCandidateConverter_{};
     bool endOfStreamDrainPending_{};
+    std::uint32_t endpointReopenAttempts_{};
     void* endOfStreamDrainConverter_{};
     void* endOfStreamDrainUnit_{};
     std::atomic<std::uint64_t> directSelectionArmEpoch_{};
