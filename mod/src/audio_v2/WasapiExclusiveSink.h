@@ -44,6 +44,7 @@ struct WasapiSinkConfig final {
     // One zero-filled device period before the first media packet. Opt-in
     // for an endpoint rebuilt after pause; never consume/drop source frames.
     bool primeWithSilence{};
+    std::uint32_t silencePrerollMs{};
     // Non-owning producer notification. The coordinator owns this handle and
     // keeps it valid until the sink has stopped and closed.
     HANDLE sourceReadyEvent{};
@@ -150,6 +151,7 @@ private:
     bool drainPositionValid_{};
     bool pausedWithBuffer_{};
     bool silencePrimePending_{};
+    std::uint64_t silencePrerollFramesRemaining_{};
     // Device position and committed PCM share the same stream-relative origin.
     // Keep this ledger across Pause; reset it only with the actual client Reset.
     std::uint64_t clockSubmittedFrames_{};
