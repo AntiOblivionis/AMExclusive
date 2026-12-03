@@ -461,7 +461,7 @@ HRESULT WasapiExclusiveSink::RenderOneBuffer() noexcept {
 
     std::uint32_t written = 0;
     bool endOfStream = false;
-    const bool silencePrime = silencePrimePending_;
+    const bool silencePrime = silencePrimePending_ || silencePrerollFramesRemaining_ > 0;
     DWORD flags = 0;
     const bool directInteger32 = config_.format.containerBits == 32 &&
         config_.format.encoding == PcmEncoding::SignedInteger;
@@ -471,7 +471,7 @@ HRESULT WasapiExclusiveSink::RenderOneBuffer() noexcept {
         std::memset(data, 0, static_cast<std::size_t>(bufferFrames_) *
                              waveFormat_.Format.nBlockAlign);
         written = bufferFrames_;
-        flags = AUDCLNT_BUFFERFLAGS_SILENT;
+        flags = silencePrimePending_ ? AUDCLNT_BUFFERFLAGS_SILENT : 0;
     } else {
         hr = source_->Fill(canonical, bufferFrames_, written, endOfStream);
     }
@@ -519,7 +519,13 @@ HRESULT WasapiExclusiveSink::RenderOneBuffer() noexcept {
     submittedBuffers_.fetch_add(1, std::memory_order_relaxed);
     if (silencePrime) {
         controlledSilenceFrames_.fetch_add(bufferFrames_, std::memory_order_relaxed);
-        silencePrimePending_ = false;
+        if (silencePrimePending_) {
+            silencePrimePending_ = false;
+        } else if (silencePrerollFramesRemaining_ > bufferFrames_) {
+            silencePrerollFramesRemaining_ -= bufferFrames_;
+        } else {
+            silencePrerollFramesRemaining_ = 0;
+        }
     }
     clockSubmittedFrames_ = committedFrames;
     clockGapTicks_ = gap;
@@ -635,6 +641,8 @@ bool WasapiExclusiveSink::FramesToClockTicks(std::uint64_t frames,
 
 void WasapiExclusiveSink::ResetClockTimeline() noexcept {
     silencePrimePending_ = config_.primeWithSilence;
+    silencePrerollFramesRemaining_ =
+        (static_cast<std::uint64_t>(config_.format.sampleRate) * config_.silencePrerollMs) / 1000u;
     clockSubmittedFrames_ = 0;
     clockGapTicks_ = 0;
     clockPositionValid_ = false;
