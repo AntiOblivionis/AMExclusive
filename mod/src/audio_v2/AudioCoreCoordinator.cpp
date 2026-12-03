@@ -3,6 +3,72 @@
 #include <new>
 
 namespace ammod::audio_v2 {
+namespace {
+
+std::wstring ResolveModIniPath() {
+    HMODULE module{};
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&ResolveModIniPath), &module) ||
+        !module) {
+        return {};
+    }
+    wchar_t path[MAX_PATH]{};
+    const DWORD len = GetModuleFileNameW(module, path, static_cast<DWORD>(std::size(path)));
+    if (!len || len >= std::size(path)) return {};
+    std::wstring iniPath(path, len);
+    const auto slash = iniPath.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return {};
+    iniPath.resize(slash + 1);
+    iniPath += L"am-exclusive.ini";
+    return iniPath;
+}
+
+std::uint32_t ReadReopenSilencePrerollMs() noexcept {
+    constexpr std::uint32_t kDefaultMs = 0u;
+    constexpr std::uint32_t kMaxMs = 10000u;
+    try {
+        const auto iniPath = ResolveModIniPath();
+        if (iniPath.empty()) return kDefaultMs;
+        const UINT configured = GetPrivateProfileIntW(
+            L"mod", L"reopen_silence_preroll_ms", kDefaultMs, iniPath.c_str());
+        return configured > kMaxMs ? kMaxMs : static_cast<std::uint32_t>(configured);
+    } catch (...) {
+        return kDefaultMs;
+    }
+}
+
+std::size_t ResolveQueueCapacity(std::size_t baseCapacity,
+                                 std::uint32_t sampleRate) noexcept {
+    constexpr std::size_t kMinCapacity = 256u;
+    constexpr std::size_t kMaxCapacity = 4096u;
+    if (baseCapacity < kMinCapacity) return baseCapacity;
+    try {
+        const auto iniPath = ResolveModIniPath();
+        if (!iniPath.empty()) {
+            const UINT overrideBlocks = GetPrivateProfileIntW(
+                L"mod", L"queue_capacity_blocks", 0u, iniPath.c_str());
+            if (overrideBlocks > 0u) {
+                const std::size_t clamped = static_cast<std::size_t>(overrideBlocks);
+                if (clamped < kMinCapacity) return kMinCapacity;
+                return clamped > kMaxCapacity ? kMaxCapacity : clamped;
+            }
+        }
+    } catch (...) {
+    }
+    const std::uint32_t prerollMs = ReadReopenSilencePrerollMs();
+    if (prerollMs == 0u || sampleRate == 0u) return baseCapacity;
+    const std::uint64_t prerollFrames =
+        (static_cast<std::uint64_t>(sampleRate) * prerollMs + 999u) / 1000u;
+    const std::uint64_t extraBlocks =
+        ((prerollFrames + 1023u) / 1024u * 3u + 1u) / 2u;
+    const std::size_t total = baseCapacity + static_cast<std::size_t>(extraBlocks);
+    return total > kMaxCapacity ? kMaxCapacity : total;
+}
+
+} // namespace
+
 
 AudioCoreCoordinator::AudioCoreCoordinator() noexcept
     : outputGate_(gate_) {}
@@ -33,9 +99,10 @@ HRESULT AudioCoreCoordinator::Enable(const AudioCoreCoordinatorConfig& config) n
         sourceReadyEvent_ = nullptr;
         return E_UNEXPECTED;
     }
-
+    const std::size_t effectiveQueueCapacity =
+        ResolveQueueCapacity(config.queueCapacity, config.sink.format.sampleRate);
     try {
-        queue_ = std::make_unique<PcmQueue>(config.queueCapacity);
+        queue_ = std::make_unique<PcmQueue>(effectiveQueueCapacity);
     } catch (const std::bad_alloc&) {
         gate_.SetUiEnabled(false);
         CloseHandle(sourceReadyEvent_);
@@ -44,6 +111,7 @@ HRESULT AudioCoreCoordinator::Enable(const AudioCoreCoordinatorConfig& config) n
     }
 
     config_ = config;
+    config_.queueCapacity = effectiveQueueCapacity;
     sourceFormat_ = config.sink.format;
     config_.sink.sourceReadyEvent = sourceReadyEvent_;
     token_ = *token;
@@ -198,8 +266,9 @@ return E_UNEXPECTED;
 sink_.Stop();
 sink_.Close();
 resampledSource_.Reset();
-
-HRESULT hr = sink_.Open(config_.sink);
+    auto reopenConfig = config_.sink;
+    reopenConfig.silencePrerollMs = ReadReopenSilencePrerollMs();
+HRESULT hr = sink_.Open(reopenConfig);
     if (SUCCEEDED(hr) && IsConverting()) {
         hr = resampledSource_.Configure(*source_, sourceFormat_, sink_.Format(),
                                         sink_.BufferFrames());
