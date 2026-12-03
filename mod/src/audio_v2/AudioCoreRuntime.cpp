@@ -1515,6 +1515,26 @@ DWORD AudioCoreRuntime::WorkerMain() noexcept {
                 if (terminalDrainTimedOut) {
                     sinkError = FinalizeEndOfStreamDrainLocked(sinkError);
                 }
+                constexpr HRESULT kResourcesInvalidated =
+                    static_cast<HRESULT>(0x88890026L); // AUDCLNT_E_RESOURCES_INVALIDATED
+                if (!terminalDrainTimedOut &&
+                    sinkError == kResourcesInvalidated &&
+                    coordinator_.Phase() == AudioCoreGatePhase::Active) {
+                    static constexpr DWORD kBackoffMs[] = {150u, 300u, 500u};
+                    bool recovered = false;
+                    while (endpointReopenAttempts_ < 3u) {
+                        const DWORD delayMs = kBackoffMs[endpointReopenAttempts_];
+                        ++endpointReopenAttempts_;
+                        Sleep(delayMs);
+                        const HRESULT reopened = coordinator_.ReopenEndpoint();
+                        if (SUCCEEDED(reopened)) {
+                            recovered = true;
+                            break;
+                        }
+                        sinkError = reopened;
+                    }
+                    if (recovered) continue;
+                }
                 if (!terminalDrainTimedOut || FAILED(sinkError)) {
                     if (SUCCEEDED(sinkError)) sinkError = E_UNEXPECTED;
                     uiEnabled_.store(false, std::memory_order_release);
@@ -2051,6 +2071,7 @@ void AudioCoreRuntime::TryActivateLocked() noexcept {
     if (callbacks_.finalizeNativeHandoff) {
         callbacks_.finalizeNativeHandoff(callbacks_.context, nativeClient);
     }
+    endpointReopenAttempts_ = 0;
     Emit(AudioCoreRuntimeEvent::Active, S_OK);
 }
 
@@ -2146,6 +2167,7 @@ void AudioCoreRuntime::RetireCaptureLocked(bool keepGraph, bool keepPendingCaptu
     streamingProducerDrainPending_ = false;
     streamingProducerDrainConverter_ = nullptr;
     streamingEofCandidateConverter_.store(nullptr, std::memory_order_release);
+    endpointReopenAttempts_ = 0;
     endOfStreamDrainPending_ = false;
     endOfStreamDrainConverter_ = nullptr;
     endOfStreamDrainUnit_ = nullptr;
