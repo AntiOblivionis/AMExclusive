@@ -191,6 +191,33 @@ HRESULT AudioCoreCoordinator::ResumeEndpoint() noexcept {
     return sink_.Start(ActiveSource());
 }
 
+HRESULT AudioCoreCoordinator::ReopenEndpoint() noexcept {
+    if (!queue_ || !source_ || gate_.Phase() != AudioCoreGatePhase::Active) {
+return E_UNEXPECTED;
+}
+sink_.Stop();
+sink_.Close();
+resampledSource_.Reset();
+
+HRESULT hr = sink_.Open(config_.sink);
+    if (SUCCEEDED(hr) && IsConverting()) {
+        hr = resampledSource_.Configure(*source_, sourceFormat_, sink_.Format(),
+                                        sink_.BufferFrames());
+    }
+    if (FAILED(hr)) {
+        sink_.Close();
+        resampledSource_.Reset();
+        return hr;
+    }
+    hr = sink_.Start(ActiveSource());
+    if (FAILED(hr)) {
+        sink_.Close();
+        resampledSource_.Reset();
+        return hr;
+    }
+    return S_OK;
+}
+
 IIntegerPcmSource& AudioCoreCoordinator::ActiveSource() noexcept {
     return IsConverting()
         ? static_cast<IIntegerPcmSource&>(resampledSource_)
