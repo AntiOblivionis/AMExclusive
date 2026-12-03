@@ -142,7 +142,9 @@ inline ErrorCategory CategorizeAudioError(HRESULT hr) noexcept {
     case AUDCLNT_E_UNSUPPORTED_FORMAT: return ErrorCategory::FormatUnsupported;
     case AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED: return ErrorCategory::ExclusiveNotAllowed;
     case AUDCLNT_E_DEVICE_IN_USE: return ErrorCategory::DeviceInUse;
-    case AUDCLNT_E_DEVICE_INVALIDATED: return ErrorCategory::DeviceInvalidated;
+    case AUDCLNT_E_DEVICE_INVALIDATED: 
+    case static_cast<HRESULT>(0x88890026L): // AUDCLNT_E_RESOURCES_INVALIDATED
+        return ErrorCategory::DeviceInvalidated;
     case AUDCLNT_E_SERVICE_NOT_RUNNING: return ErrorCategory::AudioServiceUnavailable;
     case AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED: return ErrorCategory::BufferSizeNotAligned;
     case AUDCLNT_E_ENDPOINT_CREATE_FAILED: return ErrorCategory::EndpointUnavailable;
