@@ -191,18 +191,44 @@ HRESULT AudioCoreCoordinator::ResumeEndpoint() noexcept {
     return sink_.Start(ActiveSource());
 }
 
-HRESULT AudioCoreCoordinator::ReopenEndpoint() noexcept {
+HRESULT AudioCoreCoordinator::ReopenEndpoint(bool& formatChanged) noexcept {
+    formatChanged = false;
     if (!queue_ || !source_ || gate_.Phase() != AudioCoreGatePhase::Active) {
-return E_UNEXPECTED;
-}
-sink_.Stop();
-sink_.Close();
-resampledSource_.Reset();
+        return E_UNEXPECTED;
+    }
 
-HRESULT hr = sink_.Open(config_.sink);
-    if (SUCCEEDED(hr) && IsConverting()) {
-        hr = resampledSource_.Configure(*source_, sourceFormat_, sink_.Format(),
-                                        sink_.BufferFrames());
+    const PcmFormat previousFormat = sink_.Format();
+    const std::uint32_t previousBufferFrames = sink_.BufferFrames();
+    const bool wasConverting = IsConverting();
+    // Stop() clears the render-side gate; the caller set it around graph
+    // control and still owns that intent, so restore it after the rebuild.
+    const bool resumeBlocked = sink_.ResumeBlocked();
+
+    sink_.Stop();
+    sink_.Close();
+
+    HRESULT hr = sink_.Open(config_.sink);
+    if (SUCCEEDED(hr)) {
+        const bool converting = IsConverting();
+        // Rebuilding the resampler discards the ring, the staged device period
+        // and the rational clock, so only do it when the reopened endpoint
+        // really changed the contract it was configured for.
+        const bool sameContract =
+            converting == wasConverting &&
+            sink_.BufferFrames() == previousBufferFrames &&
+            sink_.Format().sampleRate == previousFormat.sampleRate &&
+            sink_.Format().channels == previousFormat.channels &&
+            sink_.Format().containerBits == previousFormat.containerBits &&
+            sink_.Format().validBits == previousFormat.validBits;
+        if (!sameContract) {
+            if (converting) {
+                hr = resampledSource_.Configure(*source_, sourceFormat_, sink_.Format(),
+                                                sink_.BufferFrames());
+            } else {
+                resampledSource_.Reset();
+            }
+        }
+        if (SUCCEEDED(hr)) formatChanged = !sameContract;
     }
     if (FAILED(hr)) {
         sink_.Close();
@@ -215,6 +241,7 @@ HRESULT hr = sink_.Open(config_.sink);
         resampledSource_.Reset();
         return hr;
     }
+    sink_.SetResumeBlocked(resumeBlocked);
     return S_OK;
 }
 

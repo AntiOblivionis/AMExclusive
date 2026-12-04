@@ -65,7 +65,13 @@ public:
     HRESULT Start() noexcept;
     void PauseEndpoint() noexcept;
     HRESULT ResumeEndpoint() noexcept;
-    HRESULT ReopenEndpoint() noexcept;
+    // Rebuilds the exclusive client for a transient driver-driven invalidation
+    // without retiring the capture generation, queue or converter. Reports
+    // whether the reopened endpoint negotiated a different output contract so
+    // the runtime can republish it. A rebuild that negotiates the same format
+    // and buffer size leaves the resampler ring, staged period and rational
+    // clock untouched, so no source frame or terminal flag is lost.
+    HRESULT ReopenEndpoint(bool& formatChanged) noexcept;
 
     bool ShouldSuppressNative() const noexcept;
     bool IsEnabled() const noexcept { return gate_.UiEnabled(); }

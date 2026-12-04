@@ -1474,6 +1474,65 @@ bool AudioCoreRuntime::IsNativeP0CutoverActive(void* converter) const noexcept {
     return IsConverterBound(converter);
 }
 
+bool AudioCoreRuntime::EndpointReopenAllowedLocked() const noexcept {
+    EndpointReopenGate gate{};
+    gate.uiEnabled = UiEnabled();
+    gate.graphBound = graphBound_;
+    gate.phaseActive = coordinator_.Phase() == AudioCoreGatePhase::Active;
+    gate.userPaused = userPauseIntent_;
+    gate.graphPaused = graphPaused_;
+    gate.seekFenced = seekFence_;
+    gate.resumePrebufferPending = resumePrebufferPending_;
+    gate.endOfStreamDrainPending = endOfStreamDrainPending_;
+    gate.streamingDrainPending = streamingProducerDrainPending_;
+    gate.graphControlPending = graphControlPending_;
+    gate.workerStopping = workerStop_.load(std::memory_order_acquire);
+    return CanReopenEndpoint(gate);
+}
+
+bool AudioCoreRuntime::ServiceEndpointRecoveryLocked(const WasapiSinkStats& liveStats,
+                                                     HRESULT& sinkError) noexcept {
+    const auto now = GetTickCount64();
+    if (!endpointRecovery_.Active()) {
+        if (!IsRetryableEndpointFault(sinkError)) return false;
+        if (!EndpointReopenAllowedLocked()) return false;
+        // The first reopen retires this sink, so keep the statistics of the
+        // original failure for the fault dump before any COM call runs.
+        endpointRecoveryFaultStats_ = liveStats;
+        endpointRecovery_.Begin(now, sinkError);
+        return true;
+    }
+    if (!EndpointReopenAllowedLocked()) {
+        if (!UiEnabled() || !graphBound_ ||
+            coordinator_.Phase() != AudioCoreGatePhase::Active) {
+            // The generation itself is gone; report the original fault.
+            endpointRecovery_.Reset();
+            return false;
+        }
+        // A pause, seek fence, prebuffer wait or in-flight graph control owns
+        // the endpoint right now. Keep the sequence armed and reopen once that
+        // intent clears instead of starting audio behind it.
+        return true;
+    }
+    if (!endpointRecovery_.Due(now)) return true;
+
+    bool formatChanged = false;
+    const HRESULT reopened = coordinator_.ReopenEndpoint(formatChanged);
+    if (SUCCEEDED(reopened)) {
+        endpointRecovery_.OnAttemptSucceeded();
+        if (formatChanged) {
+            // The driver-driven rebuild negotiated a different endpoint format.
+            // Republish Active so the UI and broker stop showing the stale one.
+            Emit(AudioCoreRuntimeEvent::Active, S_OK);
+        }
+        return true;
+    }
+    // A failed reopen replaced the sink's lastError; the reported fault stays
+    // the original one.
+    sinkError = endpointRecovery_.firstError;
+    return endpointRecovery_.OnAttemptFailed(now, reopened);
+}
+
 DWORD WINAPI AudioCoreRuntime::WorkerThunk(void* context) noexcept {
     return static_cast<AudioCoreRuntime*>(context)->WorkerMain();
 }
@@ -1501,44 +1560,45 @@ DWORD AudioCoreRuntime::WorkerMain() noexcept {
         {
             ControlScope lock(*this);
             nextDiagnosticTelemetryTick_ = 0;
-            if (graphBound_ && coordinator_.SinkState() == WasapiSinkState::Faulted) {
-                const auto sink = coordinator_.Sink().Stats();
-                HRESULT sinkError = sink.lastError;
-                const bool terminalDrainTimedOut =
-                    sinkError == ammod::audio::kEndpointDrainTimeout &&
-                    coordinator_.Phase() == AudioCoreGatePhase::Active &&
-                    endOfStreamDrainPending_ && endOfStreamDrainConverter_ &&
-                    endOfStreamDrainConverter_ == BoundConverter() &&
-                    sink.clientStarts != 0 && sink.submittedFrames != 0 &&
-                    sink.endOfStreamSubmitted && !sink.endOfStreamComplete &&
-                    SUCCEEDED(sink.clockReadResult);
-                if (terminalDrainTimedOut) {
-                    sinkError = FinalizeEndOfStreamDrainLocked(sinkError);
-                }
-                constexpr HRESULT kResourcesInvalidated =
-                    static_cast<HRESULT>(0x88890026L); // AUDCLNT_E_RESOURCES_INVALIDATED
-                if (!terminalDrainTimedOut &&
-                    sinkError == kResourcesInvalidated &&
-                    coordinator_.Phase() == AudioCoreGatePhase::Active) {
-                    static constexpr DWORD kBackoffMs[] = {150u, 300u, 500u};
-                    bool recovered = false;
-                    while (endpointReopenAttempts_ < 3u) {
-                        const DWORD delayMs = kBackoffMs[endpointReopenAttempts_];
-                        ++endpointReopenAttempts_;
-                        Sleep(delayMs);
-                        const HRESULT reopened = coordinator_.ReopenEndpoint();
-                        if (SUCCEEDED(reopened)) {
-                            recovered = true;
-                            break;
-                        }
-                        sinkError = reopened;
+            const bool sinkFaulted =
+                coordinator_.SinkState() == WasapiSinkState::Faulted;
+            if (graphBound_ && (sinkFaulted || endpointRecovery_.Active())) {
+                const auto liveSinkStats = coordinator_.Sink().Stats();
+                const bool recovering = endpointRecovery_.Active();
+                HRESULT sinkError = recovering
+                    ? endpointRecovery_.firstError : liveSinkStats.lastError;
+                bool terminalDrainTimedOut = false;
+                if (sinkFaulted && !recovering) {
+                    terminalDrainTimedOut =
+                        sinkError == ammod::audio::kEndpointDrainTimeout &&
+                        coordinator_.Phase() == AudioCoreGatePhase::Active &&
+                        endOfStreamDrainPending_ && endOfStreamDrainConverter_ &&
+                        endOfStreamDrainConverter_ == BoundConverter() &&
+                        liveSinkStats.clientStarts != 0 &&
+                        liveSinkStats.submittedFrames != 0 &&
+                        liveSinkStats.endOfStreamSubmitted &&
+                        !liveSinkStats.endOfStreamComplete &&
+                        SUCCEEDED(liveSinkStats.clockReadResult);
+                    if (terminalDrainTimedOut) {
+                        sinkError = FinalizeEndOfStreamDrainLocked(sinkError);
+                        endpointRecovery_.Reset();
                     }
-                    if (recovered) continue;
+                }
+                // Recovery issues at most one reopen per tick under this lock.
+                // The backoff is a deadline rather than a sleep, so Stop(), the
+                // UI switch and every transport hook keep the control lock free
+                // between attempts instead of waiting out the whole schedule.
+                if (!terminalDrainTimedOut &&
+                    (recovering || IsRetryableEndpointFault(sinkError)) &&
+                    ServiceEndpointRecoveryLocked(liveSinkStats, sinkError)) {
+                    continue;
                 }
                 if (!terminalDrainTimedOut || FAILED(sinkError)) {
                     if (SUCCEEDED(sinkError)) sinkError = E_UNEXPECTED;
                     uiEnabled_.store(false, std::memory_order_release);
-                    Emit(AudioCoreRuntimeEvent::Faulted, sinkError);
+                    EmitWithSinkStats(AudioCoreRuntimeEvent::Faulted, sinkError,
+                                      recovering ? &endpointRecoveryFaultStats_ : nullptr);
+                    endpointRecovery_.Reset();
                     RetireCaptureLocked(false);
                     registry_.RetireAll();
                     continue;
@@ -1621,6 +1681,11 @@ bool AudioCoreRuntime::EventCurrentLocked(const AudioCoreRuntimeEventSnapshot& e
 }
 
 void AudioCoreRuntime::Emit(AudioCoreRuntimeEvent event, HRESULT result) noexcept {
+    EmitWithSinkStats(event, result, nullptr);
+}
+
+void AudioCoreRuntime::EmitWithSinkStats(AudioCoreRuntimeEvent event, HRESULT result,
+                                         const WasapiSinkStats* sinkStats) noexcept {
     if (!callbacks_.onEvent && !callbacks_.onEventSnapshot) return;
     AudioCoreRuntimeEventSnapshot snapshot{};
     snapshot.event = event;
@@ -1639,7 +1704,7 @@ void AudioCoreRuntime::Emit(AudioCoreRuntimeEvent event, HRESULT result) noexcep
     if (event == AudioCoreRuntimeEvent::Telemetry) {
         snapshot.stats = Stats();
     } else if (event == AudioCoreRuntimeEvent::Faulted) {
-        snapshot.stats.sink = coordinator_.Sink().Stats();
+        snapshot.stats.sink = sinkStats ? *sinkStats : coordinator_.Sink().Stats();
         // Captured on the runtime thread so the fault dump gets a coherent
         // teardown/EOF/seek state instead of a cross-thread read of live fields.
         auto& diagnostics = snapshot.diagnostics;
@@ -2071,7 +2136,7 @@ void AudioCoreRuntime::TryActivateLocked() noexcept {
     if (callbacks_.finalizeNativeHandoff) {
         callbacks_.finalizeNativeHandoff(callbacks_.context, nativeClient);
     }
-    endpointReopenAttempts_ = 0;
+    endpointRecovery_.Reset();
     Emit(AudioCoreRuntimeEvent::Active, S_OK);
 }
 
@@ -2167,7 +2232,7 @@ void AudioCoreRuntime::RetireCaptureLocked(bool keepGraph, bool keepPendingCaptu
     streamingProducerDrainPending_ = false;
     streamingProducerDrainConverter_ = nullptr;
     streamingEofCandidateConverter_.store(nullptr, std::memory_order_release);
-    endpointReopenAttempts_ = 0;
+    endpointRecovery_.Reset();
     endOfStreamDrainPending_ = false;
     endOfStreamDrainConverter_ = nullptr;
     endOfStreamDrainUnit_ = nullptr;

@@ -115,6 +115,9 @@ public:
     // small race where the source becomes ready between the worker's state
     // check and its graph-control call.
     void SetResumeBlocked(bool blocked) noexcept;
+    bool ResumeBlocked() const noexcept {
+        return resumeBlocked_.load(std::memory_order_acquire);
+    }
 
 private:
     static DWORD WINAPI RenderThreadThunk(void* context) noexcept;

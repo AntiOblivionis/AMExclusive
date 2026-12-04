@@ -3,6 +3,7 @@
 #include "ApplePcmOutput.h"
 #include "ApplePcmTap.h"
 #include "AudioCoreConverterRegistry.h"
+#include "EndpointRecoveryPolicy.h"
 #include "WasapiExclusiveSink.h"
 #include "../ProcessLifetime.h"
 
@@ -281,6 +282,11 @@ private:
     // captured IPC context; the fault observer never touches the P0 producer.
     // Legacy non-fault observers remain serialized with coordinator state.
     void Emit(AudioCoreRuntimeEvent event, HRESULT result) noexcept;
+    // A recovery sequence retires the faulted sink before it reports the final
+    // failure, so the fault dump takes the snapshot captured when the fault was
+    // first observed instead of the already reset live statistics.
+    void EmitWithSinkStats(AudioCoreRuntimeEvent event, HRESULT result,
+                           const WasapiSinkStats* sinkStats) noexcept;
     void FlushPendingEvents() const noexcept;
     void AdvanceEventEpochLocked() noexcept;
     bool EventCurrentLocked(const AudioCoreRuntimeEventSnapshot&) const noexcept;
@@ -319,6 +325,12 @@ private:
     void RetireCompletedCaptureLocked(void* converter) noexcept;
     void TryBindPendingGraphLocked() noexcept;
     void RetireCaptureLocked(bool keepGraph, bool keepPendingCapture = false) noexcept;
+    // Endpoint recovery is scheduled, never waited on: the worker issues at most
+    // one reopen per tick under this lock and returns to its wake wait between
+    // attempts. Both helpers require controlMutex_.
+    bool EndpointReopenAllowedLocked() const noexcept;
+    bool ServiceEndpointRecoveryLocked(const WasapiSinkStats& liveStats,
+                                       HRESULT& sinkError) noexcept;
     bool BuildFormat(const ConverterRegistrationSnapshot& snapshot,
                      PcmFormat& output) const noexcept;
     std::uint32_t PeriodFrames(std::uint32_t sampleRate) const noexcept;
@@ -416,7 +428,11 @@ private:
     // restart its frame cursor without waiting on the control thread.
     std::atomic<void*> streamingEofCandidateConverter_{};
     bool endOfStreamDrainPending_{};
-    std::uint32_t endpointReopenAttempts_{};
+    // Scheduled retry for a transient exclusive-endpoint fault. Replaces the
+    // former attempt counter, which could not carry a deadline or the original
+    // error across ticks.
+    EndpointRecoveryState endpointRecovery_{};
+    WasapiSinkStats endpointRecoveryFaultStats_{};
     void* endOfStreamDrainConverter_{};
     void* endOfStreamDrainUnit_{};
     std::atomic<std::uint64_t> directSelectionArmEpoch_{};
