@@ -3350,6 +3350,14 @@ void V2OnSinkLifecycle(void*, ammod::audio_v2::WasapiSinkLifecycleEvent event,
         L" qpc=" + std::to_wstring(CurrentQpc()) + L" result=" + HResultText(result));
 }
 
+// The runtime owns the recovery decisions; the host owns where they go. This
+// keeps the scheduled-retry lifecycle visible in am-exclusive.log, which is the
+// evidence a hardware reproduction is judged on.
+void V2LogDiagnostic(void*, const wchar_t* message) noexcept {
+    if (!message || !*message) return;
+    Log(L"v2 " + std::wstring(message));
+}
+
 void V2OnNativeInitialize(void* context, void* client, const wchar_t* endpoint,
                           AUDCLNT_SHAREMODE shareMode, DWORD flags,
                           const WAVEFORMATEX* format, HRESULT result) noexcept {
@@ -3875,7 +3883,8 @@ DWORD WINAPI InitializeHooks(void*) {
         &V2ResumeNativeGraphAfterFailedHandoff, kNativeAcquisitionPassthrough,
         g_nativeTraceEnabled.load(std::memory_order_acquire),
         &AudioCoreRuntimeEventCallback, &CaptureRuntimeEventContext, &PublishRuntimeEventBoundary,
-        &TryAcquirePcmProducer, &ReleasePcmProducer, &PromoteBoundLocalConverter};
+        &TryAcquirePcmProducer, &ReleasePcmProducer, &PromoteBoundLocalConverter,
+        &V2LogDiagnostic};
     if (!g_audioCoreRuntime.Start(runtimeCallbacks)) {
         Log(L"audio core v2 runtime worker failed to start; core remains fail-closed");
     }

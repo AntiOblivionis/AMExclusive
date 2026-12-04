@@ -18,6 +18,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace ammod::audio_v2 {
 
@@ -55,6 +56,9 @@ struct AudioCoreRuntimeCallbacks final {
     bool (*tryAcquireProducer)(void*) noexcept{};
     void (*releaseProducer)(void*) noexcept{};
     void (*onConverterBound)(void*, void*) noexcept{};
+    // Diagnostic sink for the scheduled endpoint-recovery lifecycle. The
+    // production host routes it to am-exclusive.log; tests leave it unset.
+    void (*logDiagnostic)(void* context, const wchar_t* message) noexcept{};
 };
 
 struct AudioCorePcmFillStats final {
@@ -330,7 +334,11 @@ private:
     // attempts. Both helpers require controlMutex_.
     bool EndpointReopenAllowedLocked() const noexcept;
     bool ServiceEndpointRecoveryLocked(const WasapiSinkStats& liveStats,
-                                       HRESULT& sinkError) noexcept;
+                                       HRESULT& sinkError, bool deadEnd) noexcept;
+    // Worker-thread only. Recovery decisions are otherwise invisible in a user
+    // log, and the reviewer-facing evidence for this path is a timestamped
+    // retry lifecycle.
+    void LogDiag(std::wstring_view message) const noexcept;
     bool BuildFormat(const ConverterRegistrationSnapshot& snapshot,
                      PcmFormat& output) const noexcept;
     std::uint32_t PeriodFrames(std::uint32_t sampleRate) const noexcept;

@@ -27,6 +27,10 @@ public:
                       std::uint32_t maxOutputFrames) noexcept;
     void Reset() noexcept;
 
+    // True while a Configure() contract is in effect. The coordinator uses this
+    // instead of the sink state, which reads Closed during a dead-end rebuild.
+    bool Configured() const noexcept { return source_ != nullptr; }
+
     HRESULT Prepare(std::uint32_t capacityFrames) noexcept override;
     bool CanProvide(std::uint32_t capacityFrames) const noexcept override;
     std::size_t AvailableFrames() const noexcept override;

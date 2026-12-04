@@ -59,6 +59,7 @@ HRESULT WasapiExclusiveSink::Open(const WasapiSinkConfig& config) noexcept {
     resumeBlocked_.store(false, std::memory_order_release);
     endOfStreamSubmitted_.store(false, std::memory_order_release);
     endOfStreamComplete_.store(false, std::memory_order_release);
+    endpointInvalidated_.store(false, std::memory_order_release);
     const auto candidateCount = config_.formatCandidateCount == 0
         ? 1u : config_.formatCandidateCount;
     if (candidateCount > kMaxFormatCandidates) {
@@ -927,6 +928,12 @@ void WasapiExclusiveSink::ReleaseInterfaces() noexcept {
 
 void WasapiExclusiveSink::RecordError(HRESULT error) noexcept {
     if (FAILED(error)) lastError_.store(error, std::memory_order_release);
+    // Keep the rebuildable invalidation visible after the Close() that usually
+    // follows it, so the owner can distinguish a dead endpoint from a clean
+    // teardown instead of observing only Closed.
+    if (error == kAudioClientResourcesInvalidated) {
+        endpointInvalidated_.store(true, std::memory_order_release);
+    }
 }
 
 void WasapiExclusiveSink::NotifyLifecycle(WasapiSinkLifecycleEvent event,

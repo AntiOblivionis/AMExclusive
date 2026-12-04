@@ -100,6 +100,9 @@ public:
     const AudioCoreCoordinatorStats Stats() const noexcept;
     const WasapiExclusiveSink& Sink() const noexcept { return sink_; }
     WasapiSinkState SinkState() const noexcept { return sink_.State(); }
+    // True when the current stream observed a rebuildable endpoint
+    // invalidation, even if a later Close() already left it Closed.
+    bool SinkInvalidated() const noexcept { return sink_.EndpointInvalidated(); }
     void SetSinkResumeBlocked(bool blocked) noexcept { sink_.SetResumeBlocked(blocked); }
     std::size_t BufferedBlocks() const noexcept { return queue_ ? queue_->Size() : 0; }
     std::size_t BufferedFrames() const noexcept {
@@ -145,6 +148,12 @@ private:
     WasapiExclusiveSink sink_{};
     HANDLE sourceReadyEvent_{};
     std::uint64_t nextSequence_{};
+    // Last negotiated endpoint contract. A dead-end rebuild starts from a
+    // Closed sink, whose live format and buffer size have already been reset,
+    // so the comparison that decides whether the resampler may keep its state
+    // has to use what the previous Open actually produced.
+    PcmFormat lastSinkFormat_{};
+    std::uint32_t lastSinkBufferFrames_{};
     std::atomic<std::uint64_t> capturedFrames_{};
     std::atomic<std::uint64_t> droppedFrames_{};
 };

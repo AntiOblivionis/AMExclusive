@@ -4,9 +4,18 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 
 namespace ammod::audio_v2 {
 namespace {
+
+// Recovery diagnostics print HRESULTs as the 0x%08lX form users already quote
+// in reports, so a captured log line maps straight onto a documented code.
+std::wstring Hex32(HRESULT value) {
+    wchar_t buffer[16]{};
+    swprintf_s(buffer, L"0x%08lX", static_cast<unsigned long>(value));
+    return buffer;
+}
 
 static_assert(ammod::audio::BitPerfectFormatCandidates{}.values.size() <=
               kMaxFormatCandidates,
@@ -1474,6 +1483,12 @@ bool AudioCoreRuntime::IsNativeP0CutoverActive(void* converter) const noexcept {
     return IsConverterBound(converter);
 }
 
+void AudioCoreRuntime::LogDiag(std::wstring_view message) const noexcept {
+    if (!callbacks_.logDiagnostic || message.empty()) return;
+    std::wstring text(message);
+    callbacks_.logDiagnostic(callbacks_.context, text.c_str());
+}
+
 bool AudioCoreRuntime::EndpointReopenAllowedLocked() const noexcept {
     EndpointReopenGate gate{};
     gate.uiEnabled = UiEnabled();
@@ -1491,15 +1506,25 @@ bool AudioCoreRuntime::EndpointReopenAllowedLocked() const noexcept {
 }
 
 bool AudioCoreRuntime::ServiceEndpointRecoveryLocked(const WasapiSinkStats& liveStats,
-                                                     HRESULT& sinkError) noexcept {
+                                                     HRESULT& sinkError,
+                                                     bool deadEnd) noexcept {
     const auto now = GetTickCount64();
     if (!endpointRecovery_.Active()) {
         if (!IsRetryableEndpointFault(sinkError)) return false;
-        if (!EndpointReopenAllowedLocked()) return false;
+        if (!EndpointReopenAllowedLocked()) {
+            // A dead endpoint behind a pause, seek or graph-control is not a
+            // fault: wait for that intent to clear instead of retiring the
+            // generation. A genuine fault keeps the fatal path.
+            return deadEnd;
+        }
         // The first reopen retires this sink, so keep the statistics of the
         // original failure for the fault dump before any COM call runs.
         endpointRecoveryFaultStats_ = liveStats;
         endpointRecovery_.Begin(now, sinkError);
+        LogDiag(L"endpoint recovery armed reason=" + Hex32(sinkError) +
+                (deadEnd ? L" observed=closed-after-stop" : L" observed=faulted") +
+                L" attempts=0 firstBackoffMs=" +
+                std::to_wstring(EndpointReopenBackoffMs(0)));
         return true;
     }
     if (!EndpointReopenAllowedLocked()) {
@@ -1509,6 +1534,9 @@ bool AudioCoreRuntime::ServiceEndpointRecoveryLocked(const WasapiSinkStats& live
         if (endOfStreamDrainPending_ || streamingProducerDrainPending_ ||
             !UiEnabled() || !graphBound_ ||
             coordinator_.Phase() != AudioCoreGatePhase::Active) {
+            LogDiag(L"endpoint recovery abandoned attempts=" +
+                    std::to_wstring(endpointRecovery_.attempts) +
+                    L" firstError=" + Hex32(endpointRecovery_.firstError));
             endpointRecovery_.Reset();
             return false;
         }
@@ -1522,6 +1550,9 @@ bool AudioCoreRuntime::ServiceEndpointRecoveryLocked(const WasapiSinkStats& live
     bool formatChanged = false;
     const HRESULT reopened = coordinator_.ReopenEndpoint(formatChanged);
     if (SUCCEEDED(reopened)) {
+        LogDiag(L"endpoint recovery recovered attempt=" +
+                std::to_wstring(endpointRecovery_.attempts + 1u) +
+                L" formatChanged=" + (formatChanged ? L"1" : L"0"));
         endpointRecovery_.OnAttemptSucceeded();
         if (formatChanged) {
             // The driver-driven rebuild negotiated a different endpoint format.
@@ -1530,10 +1561,20 @@ bool AudioCoreRuntime::ServiceEndpointRecoveryLocked(const WasapiSinkStats& live
         }
         return true;
     }
+    LogDiag(L"endpoint recovery attempt=" +
+            std::to_wstring(endpointRecovery_.attempts + 1u) +
+            L" failed result=" + Hex32(reopened));
     // A failed reopen replaced the sink's lastError; the reported fault stays
     // the original one.
     sinkError = endpointRecovery_.firstError;
-    return endpointRecovery_.OnAttemptFailed(now, reopened);
+    const bool retry = endpointRecovery_.OnAttemptFailed(now, reopened);
+    if (!retry) {
+        LogDiag(L"endpoint recovery exhausted attempts=" +
+                std::to_wstring(endpointRecovery_.attempts) +
+                L" firstError=" + Hex32(endpointRecovery_.firstError) +
+                L" lastResult=" + Hex32(reopened));
+    }
+    return retry;
 }
 
 DWORD WINAPI AudioCoreRuntime::WorkerThunk(void* context) noexcept {
@@ -1565,7 +1606,17 @@ DWORD AudioCoreRuntime::WorkerMain() noexcept {
             nextDiagnosticTelemetryTick_ = 0;
             const bool sinkFaulted =
                 coordinator_.SinkState() == WasapiSinkState::Faulted;
-            if (graphBound_ && (sinkFaulted || endpointRecovery_.Active())) {
+            // A driver-driven invalidation is often observed inside the
+            // teardown that follows it: the failing Stop() sets Faulted,
+            // Close() immediately leaves Closed, and the 50 ms tick never sees
+            // the fault. Without this the coordinator stays Active on a dead
+            // sink and nothing in the state machine reopens it.
+            const bool sinkDeadEnd =
+                !sinkFaulted &&
+                coordinator_.SinkState() == WasapiSinkState::Closed &&
+                coordinator_.Phase() == AudioCoreGatePhase::Active &&
+                coordinator_.SinkInvalidated();
+            if (graphBound_ && (sinkFaulted || sinkDeadEnd || endpointRecovery_.Active())) {
                 const auto liveSinkStats = coordinator_.Sink().Stats();
                 const bool recovering = endpointRecovery_.Active();
                 HRESULT sinkError = recovering
@@ -1593,7 +1644,7 @@ DWORD AudioCoreRuntime::WorkerMain() noexcept {
                 // between attempts instead of waiting out the whole schedule.
                 if (!terminalDrainTimedOut &&
                     (recovering || IsRetryableEndpointFault(sinkError)) &&
-                    ServiceEndpointRecoveryLocked(liveSinkStats, sinkError)) {
+                    ServiceEndpointRecoveryLocked(liveSinkStats, sinkError, sinkDeadEnd)) {
                     continue;
                 }
                 if (!terminalDrainTimedOut || FAILED(sinkError)) {

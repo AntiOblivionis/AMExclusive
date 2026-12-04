@@ -46,6 +46,8 @@ HRESULT AudioCoreCoordinator::Enable(const AudioCoreCoordinatorConfig& config) n
     config_ = config;
     sourceFormat_ = config.sink.format;
     config_.sink.sourceReadyEvent = sourceReadyEvent_;
+    lastSinkFormat_ = {};
+    lastSinkBufferFrames_ = 0;
     token_ = *token;
     nextSequence_ = 0;
     verifier_.Reset(sourceFormat_, config_.mediaGeneration);
@@ -153,6 +155,8 @@ HRESULT AudioCoreCoordinator::OpenEndpoint() noexcept {
         gate_.Fail(token_);
         return E_UNEXPECTED;
     }
+    lastSinkFormat_ = sink_.Format();
+    lastSinkBufferFrames_ = sink_.BufferFrames();
     return S_OK;
 }
 
@@ -197,9 +201,12 @@ HRESULT AudioCoreCoordinator::ReopenEndpoint(bool& formatChanged) noexcept {
         return E_UNEXPECTED;
     }
 
-    const PcmFormat previousFormat = sink_.Format();
-    const std::uint32_t previousBufferFrames = sink_.BufferFrames();
-    const bool wasConverting = IsConverting();
+    const PcmFormat previousFormat = lastSinkFormat_;
+    const std::uint32_t previousBufferFrames = lastSinkBufferFrames_;
+    // The sink may already be Closed when the invalidation surfaced inside a
+    // teardown, so ask the resampler what contract it is still holding rather
+    // than the sink state.
+    const bool wasConverting = resampledSource_.Configured();
     // Stop() clears the render-side gate; the caller set it around graph
     // control and still owns that intent, so restore it after the rebuild.
     const bool resumeBlocked = sink_.ResumeBlocked();
@@ -242,6 +249,8 @@ HRESULT AudioCoreCoordinator::ReopenEndpoint(bool& formatChanged) noexcept {
         return hr;
     }
     sink_.SetResumeBlocked(resumeBlocked);
+    lastSinkFormat_ = sink_.Format();
+    lastSinkBufferFrames_ = sink_.BufferFrames();
     return S_OK;
 }
 

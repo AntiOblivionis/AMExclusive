@@ -1,5 +1,6 @@
 #pragma once
 
+#include "EndpointRecoveryPolicy.h"
 #include "IntegerPcmSource.h"
 #include "PcmTypes.h"
 
@@ -110,6 +111,13 @@ public:
     bool EndOfStreamComplete() const noexcept {
         return endOfStreamComplete_.load(std::memory_order_acquire);
     }
+    // Sticky for the stream, cleared only by Open(). A driver-driven
+    // invalidation is often observed inside the teardown that follows it: the
+    // failing Stop() sets Faulted, Close() immediately leaves Closed, and the
+    // owner would otherwise see a clean teardown instead of a dead endpoint.
+    bool EndpointInvalidated() const noexcept {
+        return endpointInvalidated_.load(std::memory_order_acquire);
+    }
     // The coordinator blocks the render thread from consuming a producer
     // notification while it pauses/resumes Apple's graph.  This closes the
     // small race where the source becomes ready between the worker's state
@@ -185,6 +193,7 @@ private:
     std::atomic<bool> resumeBlocked_{};
     std::atomic<bool> endOfStreamSubmitted_{};
     std::atomic<bool> endOfStreamComplete_{};
+    std::atomic<bool> endpointInvalidated_{};
     IIntegerPcmSource* source_{};
     std::uint32_t bufferFrames_{};
     // MTA usage is a process lease, balanced by this exact cookie on any
