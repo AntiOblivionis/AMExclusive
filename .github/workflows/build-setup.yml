@@ -24,6 +24,13 @@ jobs:
       - name: Build self-contained Setup
         run: ./mod/scripts/Build-Mod.ps1 -Configuration Release -BuildDirectory "$env:RUNNER_TEMP/ame-build" -WinUIMetadataDirectory "$env:RUNNER_TEMP/ame-winui"
 
+      - name: Run endpoint recovery policy tests
+        run: |
+          cmake --build "$env:RUNNER_TEMP/ame-build" --config Release --target am_exclusive_recovery_policy_test
+          if ($LASTEXITCODE -ne 0) { throw "Recovery policy test build failed: $LASTEXITCODE" }
+          & "$env:RUNNER_TEMP/ame-build/Release/am_exclusive_recovery_policy_test.exe"
+          if ($LASTEXITCODE -ne 0) { throw "Recovery policy tests failed: $LASTEXITCODE" }
+
       - name: Verify embedded installer payload
         run: |
           & "$env:RUNNER_TEMP/ame-build/dist/AMExclusive-Setup.exe" --extract-test

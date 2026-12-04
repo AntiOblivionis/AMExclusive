@@ -1,4 +1,22 @@
-# WASAPI drain hardware regression probe
+# Tests
+
+## Endpoint recovery policy
+
+Pure decision-logic coverage for the exclusive-endpoint retry that follows
+`AUDCLNT_E_RESOURCES_INVALIDATED (0x88890026)`. It opens no audio device and
+needs no hardware, so `Build Setup` runs it on every build:
+
+```powershell
+cmake --build <build-directory> --config Release --target am_exclusive_recovery_policy_test
+<build-directory>\Release\am_exclusive_recovery_policy_test.exe
+```
+
+The cases cover the retryable/non-retryable split, the `150/300/500` ms schedule,
+attempt exhaustion, a non-transient reopen failure ending the sequence early,
+successful recovery clearing the state, and every pause/seek/prebuffer/EOS-drain
+state that must suppress a reopen.
+
+## WASAPI drain hardware regression probe
 
 Build explicitly (the target is excluded from normal builds):
 

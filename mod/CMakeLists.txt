@@ -16,6 +16,17 @@ target_include_directories(am_exclusive_drain_probe PRIVATE src)
 target_compile_definitions(am_exclusive_drain_probe PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(am_exclusive_drain_probe PRIVATE ole32 uuid avrt)
 
+# Exclusive-endpoint recovery policy coverage. Unlike the drain probe this opens
+# no audio device and runs unattended, so Build Setup executes it every build.
+add_executable(am_exclusive_recovery_policy_test EXCLUDE_FROM_ALL
+  tests/EndpointRecoveryPolicyTest.cpp)
+target_include_directories(am_exclusive_recovery_policy_test PRIVATE src)
+target_compile_definitions(am_exclusive_recovery_policy_test PRIVATE
+  UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+if(MSVC)
+  target_compile_options(am_exclusive_recovery_policy_test PRIVATE /W4 /permissive- /EHsc)
+endif()
+
 include(FetchContent)
 FetchContent_Declare(
   minhook
