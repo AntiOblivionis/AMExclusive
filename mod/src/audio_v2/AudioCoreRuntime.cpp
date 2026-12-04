@@ -1503,9 +1503,12 @@ bool AudioCoreRuntime::ServiceEndpointRecoveryLocked(const WasapiSinkStats& live
         return true;
     }
     if (!EndpointReopenAllowedLocked()) {
-        if (!UiEnabled() || !graphBound_ ||
+        // An end-of-stream or streaming drain now owns the endpoint, or the
+        // generation itself is gone. Retrying cannot help and must not outlive
+        // them, so abandon the sequence and let the normal fault path run.
+        if (endOfStreamDrainPending_ || streamingProducerDrainPending_ ||
+            !UiEnabled() || !graphBound_ ||
             coordinator_.Phase() != AudioCoreGatePhase::Active) {
-            // The generation itself is gone; report the original fault.
             endpointRecovery_.Reset();
             return false;
         }
