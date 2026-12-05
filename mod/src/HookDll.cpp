@@ -3016,9 +3016,11 @@ AppleOSStatus __cdecl HookV2AudioUnitSetProperty(void* unit, std::uint32_t prope
         g_threadGraphFormat.sampleRate == rate &&
         g_threadGraphFormat.channels == streamFormat->mChannelsPerFrame;
     constexpr std::uint32_t qlac = 0x716C6163; // 'qlac'
+    constexpr std::uint32_t alac = 0x616C6163; // 'alac'
     constexpr std::uint32_t qaac = 0x71616163; // 'qaac'
     const bool qlacCandidateMatches = hasFreshCandidate &&
-        g_threadGraphFormat.encodedFormat == qlac &&
+        (g_threadGraphFormat.encodedFormat == qlac ||
+         g_threadGraphFormat.encodedFormat == alac) &&
         IsSupportedSourceBitDepth(g_threadGraphFormat.sourceBitDepth);
     const bool qaacCandidateMatches = hasFreshCandidate &&
         g_threadGraphFormat.encodedFormat == qaac;

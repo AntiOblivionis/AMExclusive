@@ -922,8 +922,14 @@ void AudioCoreRuntime::OnAudioUnitInitialized(void* unit, void* candidateConvert
                     observationId > seekRebuild_.lastObservation &&
                     registry_.FindCandidateAnyPrecision(sampleRate, channels, 0, liveConverter,
                                                         liveBits, true, 0, seekRebuild_.lastRegistration);
+                bool matchedByHintDepth = false;
+                if (!uniqueLive && !uniqueAfterSeek && hintedDepth != 0 &&
+                    registry_.FindCandidate(sampleRate, channels, hintedDepth, 0, liveConverter)) {
+                    liveBits = hintedDepth;
+                    matchedByHintDepth = true;
+                }
                 ConverterRegistrationSnapshot live{};
-                if ((uniqueLive || uniqueAfterSeek) && liveBits != 0 &&
+                if ((uniqueLive || uniqueAfterSeek || matchedByHintDepth) && liveBits != 0 &&
                     ((ignoredRegistrationId == 0 && !uniqueAfterSeek) || liveBits == hintedDepth) &&
                     registry_.Snapshot(liveConverter, live) &&
                     (live.registration.encodedFormat == kAlac ||
