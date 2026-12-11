@@ -59,7 +59,7 @@ constexpr BitPerfectFormatCandidates SelectBitPerfectFormatCandidates(
     // mapper/packer leaves the additional low bits zero, with no rounding.
     case 16: return {{{{16, 16}, {16, 24}, {16, 32},
                        {24, 24}, {24, 32}, {32, 32}}}, 6};
-    case 24: return {{{{24, 24}, {24, 32}, {32, 32}}}, 3};
+    case 24: return {{{{24, 32}, {24, 24}, {32, 32}}}, 3};
     case 32: return {{{{32, 32}}}, 1};
     default: return {};
     }
@@ -81,8 +81,8 @@ static_assert(SelectBitPerfectFormatCandidates(16).values[3] == BitPerfectFormat
 static_assert(SelectBitPerfectFormatCandidates(16).values[4] == BitPerfectFormatTuple{24, 32});
 static_assert(SelectBitPerfectFormatCandidates(16).values[5] == BitPerfectFormatTuple{32, 32});
 static_assert(SelectBitPerfectFormatCandidates(24).count == 3);
-static_assert(SelectBitPerfectFormatCandidates(24).values[0] == BitPerfectFormatTuple{24, 24});
-static_assert(SelectBitPerfectFormatCandidates(24).values[1] == BitPerfectFormatTuple{24, 32});
+static_assert(SelectBitPerfectFormatCandidates(24).values[0] == BitPerfectFormatTuple{24, 32});
+static_assert(SelectBitPerfectFormatCandidates(24).values[1] == BitPerfectFormatTuple{24, 24});
 static_assert(SelectBitPerfectFormatCandidates(24).values[2] == BitPerfectFormatTuple{32, 32});
 static_assert(SelectBitPerfectFormatCandidates(32, true).count == 1);
 static_assert(SelectBitPerfectFormatCandidates(32, true).values[0] == BitPerfectFormatTuple{32, 32});
