@@ -99,6 +99,17 @@ To install or upgrade, run `AMExclusive-Setup.exe` and choose `1`. Then open App
 
 To uninstall, run the same setup and choose `2`, or uninstall **AMExclusive** from **Windows Settings > Apps > Installed apps**.
 
+## Code signing policy
+
+This policy applies to AMExclusive releases signed through the SignPath Foundation program. Each release identifies the signing status of its installer.
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- Committer and reviewer — [AntiOblivionis](https://github.com/AntiOblivionis)
+- Signing approver — [AntiOblivionis](https://github.com/AntiOblivionis)
+
+AMExclusive transfers information to other networked systems only when specifically requested by the user or operator. Audio processing and diagnostic logs stay on the device. Apple Music's own data handling is covered by the [Apple Privacy Policy](https://www.apple.com/legal/privacy/).
+
 ## Acknowledgements
 
 Thanks to the [LINUX DO community](https://linux.do/) for the discussion, support, and feedback provided during the development and testing of this project.

@@ -99,6 +99,10 @@ mod\build\dist\AMExclusive-Setup.exe
 
 卸载时，运行同一个 Setup 并选择 `2`，或在 **Windows 设置 > 应用 > 已安装的应用** 中卸载 **AMExclusive**。
 
+## Code signing policy
+
+请参阅 [代码签名政策](README.md#code-signing-policy)，其中列出了签名职责和隐私说明。
+
 ## 致谢
 
 感谢 [LINUX DO 社区](https://linux.do/) 在项目开发与测试过程中提供的交流、支持与反馈。
