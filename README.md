@@ -108,7 +108,7 @@ Free code signing provided by [SignPath.io](https://signpath.io/), certificate b
 - Committer and reviewer — [AntiOblivionis](https://github.com/AntiOblivionis)
 - Signing approver — [AntiOblivionis](https://github.com/AntiOblivionis)
 
-AMExclusive transfers information to other networked systems only when specifically requested by the user or operator. Audio processing and diagnostic logs stay on the device. Apple Music's own data handling is covered by the [Apple Privacy Policy](https://www.apple.com/legal/privacy/).
+AMExclusive operates locally and does not initiate network connections. Audio processing, communication between AMExclusive components, and diagnostic logging all take place on the device. Apple Music's own data handling is covered by the [Apple Privacy Policy](https://www.apple.com/legal/privacy/).
 
 ## Acknowledgements
 

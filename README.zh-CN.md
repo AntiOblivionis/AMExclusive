@@ -101,7 +101,7 @@ mod\build\dist\AMExclusive-Setup.exe
 
 ## Code signing policy
 
-请参阅 [代码签名政策](README.md#code-signing-policy)，其中列出了签名职责和隐私说明。
+AMExclusive 的音频处理、组件间通信和诊断日志均在本机完成，程序本身不会发起网络连接。签名职责和隐私说明见 [代码签名政策](README.md#code-signing-policy)。
 
 ## 致谢
 
