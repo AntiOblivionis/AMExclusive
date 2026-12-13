@@ -4,6 +4,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
+#include <optional>
 
 namespace ammod::audio {
 
@@ -59,10 +61,46 @@ constexpr BitPerfectFormatCandidates SelectBitPerfectFormatCandidates(
     // mapper/packer leaves the additional low bits zero, with no rounding.
     case 16: return {{{{16, 16}, {16, 24}, {16, 32},
                        {24, 24}, {24, 32}, {32, 32}}}, 6};
-    case 24: return {{{{24, 32}, {24, 24}, {32, 32}}}, 3};
+    case 24: return {{{{24, 24}, {24, 32}, {32, 32}}}, 3};
     case 32: return {{{{32, 32}}}, 1};
     default: return {};
     }
+}
+
+// Stable IPC codes, independent of the automatic negotiation order.
+// Code zero means automatic. The INI and UI both use the textual form.
+struct OutputOverrideChoice {
+    std::wstring_view text;
+    BitPerfectFormatTuple format;
+};
+
+inline constexpr std::array<OutputOverrideChoice, 7> kOutputOverrides{{
+    {L"", {}}, {L"16/16", {16, 16}}, {L"16/24", {16, 24}}, {L"16/32", {16, 32}},
+    {L"24/24", {24, 24}}, {L"24/32", {24, 32}}, {L"32/32", {32, 32}},
+}};
+
+struct OutputOverrides {
+    std::uint8_t for16{};
+    std::uint8_t for24{};
+};
+
+constexpr bool IsOutputOverrideValid(std::uint32_t sourceBits, std::uint8_t code) noexcept {
+    return (sourceBits == 16 || sourceBits == 24) && code < kOutputOverrides.size() &&
+        (code == 0 || kOutputOverrides[code].format.validBits >= sourceBits);
+}
+
+constexpr std::optional<std::uint8_t> ParseOutputOverride(
+    std::uint32_t sourceBits, std::wstring_view text) noexcept {
+    for (std::uint8_t code = 0; code < kOutputOverrides.size(); ++code) {
+        if (kOutputOverrides[code].text == text && IsOutputOverrideValid(sourceBits, code))
+            return code;
+    }
+    return std::nullopt;
+}
+
+constexpr std::uint8_t OverrideForSource(OutputOverrides overrides, std::uint32_t sourceBits) noexcept {
+    const auto code = sourceBits == 16 ? overrides.for16 : overrides.for24;
+    return IsOutputOverrideValid(sourceBits, code) ? code : 0;
 }
 
 constexpr bool IsUnsupportedLocalInt32(std::uint32_t formatId,
@@ -73,6 +111,11 @@ constexpr bool IsUnsupportedLocalInt32(std::uint32_t formatId,
            (formatFlags & kFormatFlagIsSignedInteger) != 0;
 }
 
+static_assert(ParseOutputOverride(16, L"") == 0 && ParseOutputOverride(24, L"") == 0);
+static_assert(ParseOutputOverride(16, L"24/32") == 5 && ParseOutputOverride(24, L"24/32") == 5);
+static_assert(!ParseOutputOverride(24, L"16/16") && !ParseOutputOverride(16, L"24/16"));
+static_assert(!ParseOutputOverride(16, L"24/320") && !ParseOutputOverride(24, L"2432"));
+static_assert(OverrideForSource({1, 5}, 32) == 0);
 static_assert(SelectBitPerfectFormatCandidates(16).count == 6);
 static_assert(SelectBitPerfectFormatCandidates(16).values[0] == BitPerfectFormatTuple{16, 16});
 static_assert(SelectBitPerfectFormatCandidates(16).values[1] == BitPerfectFormatTuple{16, 24});
@@ -81,8 +124,8 @@ static_assert(SelectBitPerfectFormatCandidates(16).values[3] == BitPerfectFormat
 static_assert(SelectBitPerfectFormatCandidates(16).values[4] == BitPerfectFormatTuple{24, 32});
 static_assert(SelectBitPerfectFormatCandidates(16).values[5] == BitPerfectFormatTuple{32, 32});
 static_assert(SelectBitPerfectFormatCandidates(24).count == 3);
-static_assert(SelectBitPerfectFormatCandidates(24).values[0] == BitPerfectFormatTuple{24, 32});
-static_assert(SelectBitPerfectFormatCandidates(24).values[1] == BitPerfectFormatTuple{24, 24});
+static_assert(SelectBitPerfectFormatCandidates(24).values[0] == BitPerfectFormatTuple{24, 24});
+static_assert(SelectBitPerfectFormatCandidates(24).values[1] == BitPerfectFormatTuple{24, 32});
 static_assert(SelectBitPerfectFormatCandidates(24).values[2] == BitPerfectFormatTuple{32, 32});
 static_assert(SelectBitPerfectFormatCandidates(32, true).count == 1);
 static_assert(SelectBitPerfectFormatCandidates(32, true).values[0] == BitPerfectFormatTuple{32, 32});

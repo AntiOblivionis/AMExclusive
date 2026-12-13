@@ -177,8 +177,15 @@ inline bool PackCanonicalPcm32(const std::int32_t* source,
     return false;
 }
 
+// The settings probe and the renderer must offer the same declarations.
+// Legacy WAVEFORMATEX cannot express a distinct valid-bit count.
+constexpr unsigned WasapiDeclarationCount(const PcmFormat& format, bool allowConversion) noexcept {
+    if (!allowConversion) return 1;
+    return format.validBits == format.containerBits ? 3 : 2;
+}
+
 inline bool MakeWasapiFormat(const PcmFormat& source, WAVEFORMATEXTENSIBLE& output,
-                             bool allowConversion = false) noexcept {
+                             bool allowConversion = false, unsigned declaration = 0) noexcept {
     if (!IsValidEndpointFormat(source, allowConversion)) return false;
     output = {};
     output.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
@@ -190,7 +197,13 @@ inline bool MakeWasapiFormat(const PcmFormat& source, WAVEFORMATEXTENSIBLE& outp
     output.Format.nAvgBytesPerSec = source.sampleRate * output.Format.nBlockAlign;
     output.Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
     output.Samples.wValidBitsPerSample = source.validBits;
-    output.dwChannelMask = kStereoChannelMask;
+    output.dwChannelMask = declaration == 1 ? 0 : kStereoChannelMask;
+    if (declaration == 2) {
+        if (source.validBits != source.containerBits) return false;
+        output.Format.wFormatTag = source.encoding == PcmEncoding::IeeeFloat
+            ? WAVE_FORMAT_IEEE_FLOAT : WAVE_FORMAT_PCM;
+        output.Format.cbSize = 0;
+    }
     output.SubFormat = source.encoding == PcmEncoding::IeeeFloat
         ? KSDATAFORMAT_SUBTYPE_IEEE_FLOAT : KSDATAFORMAT_SUBTYPE_PCM;
     return true;

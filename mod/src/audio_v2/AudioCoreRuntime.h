@@ -5,6 +5,7 @@
 #include "AudioCoreConverterRegistry.h"
 #include "WasapiExclusiveSink.h"
 #include "../ProcessLifetime.h"
+#include "../AudioFormatPolicy.h"
 
 #include <audioclient.h>
 #include <windows.h>
@@ -133,6 +134,7 @@ struct AudioCoreRuntimeEventSnapshot final {
     std::uint64_t mediaGeneration{};
     void* converter{};
     PcmFormat outputFormat{}, sourceFormat{};
+    wchar_t endpointId[256]{};
     bool resampled{}, reducingBitDepth{}, sourceMappingExact{}, converting{};
     AudioCoreRuntimeStats stats{};
     AudioCoreRuntimeDiagnostics diagnostics{};
@@ -159,6 +161,7 @@ public:
     void SetUiEnabled(bool enabled) noexcept;
     void SetHardwareBufferMilliseconds(std::uint32_t milliseconds) noexcept;
     void SetAllowResampling(bool enabled) noexcept;
+    void SetOutputOverrides(audio::OutputOverrides overrides) noexcept;
     bool UiEnabled() const noexcept { return uiEnabled_.load(std::memory_order_acquire); }
 
     // UI transport intents are control-plane only. They gate when the exact
@@ -330,6 +333,7 @@ private:
     std::atomic<bool> abandoned_{};
     std::atomic<std::uint32_t> hardwareBufferMs_{20};
     std::atomic<bool> allowResampling_{};
+    std::atomic<audio::OutputOverrides> outputOverrides_{};
     HANDLE wakeEvent_{};
     HANDLE workerThread_{};
 

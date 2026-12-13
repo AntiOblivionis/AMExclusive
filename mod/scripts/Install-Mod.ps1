@@ -173,6 +173,7 @@ Write-ProgressMilestone 32 'stop_runtime'
 $preservedMode = $null
 $preservedPeriod100ns = $null
 $preservedAllowResampling = $null
+$preservedOverrides = @{}
 foreach ($existingIni in @(
     (Join-Path $install 'am-exclusive.ini')
 )) {
@@ -180,6 +181,9 @@ foreach ($existingIni in @(
     foreach ($line in [IO.File]::ReadAllLines($existingIni)) {
         if ($line -match '^\s*mode\s*=\s*(probe|exclusive)\s*$') {
             $preservedMode = $Matches[1].ToLowerInvariant()
+        }
+        if ($line -match '^\s*(output_override_16|output_override_24)\s*=\s*(16/16|16/24|16/32|24/24|24/32|32/32)\s*$') {
+            $preservedOverrides[$Matches[1].ToLowerInvariant()] = $Matches[2]
         }
         if ($line -match '^\s*allow_resampling\s*=\s*([01])\s*$') {
             $preservedAllowResampling = [int]$Matches[1]
@@ -240,6 +244,14 @@ if ($null -ne $preservedAllowResampling) {
         $iniText, '(?m)^\s*allow_resampling\s*=.*$', "allow_resampling=$preservedAllowResampling")
     $utf8NoBom = New-Object Text.UTF8Encoding($false)
     [IO.File]::WriteAllText($iniPath, $iniText, $utf8NoBom)
+}
+if ($preservedOverrides.Count) {
+    $iniPath = Join-Path $install 'am-exclusive.ini'
+    $iniText = [IO.File]::ReadAllText($iniPath)
+    foreach ($key in $preservedOverrides.Keys) {
+        $iniText = [regex]::Replace($iniText, "(?m)^$key=[^\r\n]*", "$key=$($preservedOverrides[$key])")
+    }
+    [IO.File]::WriteAllText($iniPath, $iniText, [Text.UTF8Encoding]::new($false))
 }
 # Only this file is intentionally transformed to preserve the user's settings.
 $expectedHashes['am-exclusive.ini'] = Get-Sha256Hex (Join-Path $install 'am-exclusive.ini')

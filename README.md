@@ -57,6 +57,7 @@ In Apple Music, open **Settings > Playback** and use the following settings:
 - Turn **Dolby Atmos** off.
 - Turn **Exclusive Mode** on.
 - Enter an integer from `1` through `100` milliseconds in **Hardware buffer** field and select **Apply**. The setting is used when exclusive output opens for the next song. The default is `20` ms; try a higher value if encountering playback problems.
+- If a driver accepts a format but playback sounds wrong, use the **16-bit** or **24-bit song output depth override**. Enter valid bits/container bits (e.g. `24/32`) and select **Apply**. Clear the field and select **Apply** to restore automatic selection. Valid bits must be at least the song’s bit depth. Overrides apply to all devices from the next song onward. Compatibility mode can still change the sample rate while retaining the selected bit depths.
 - Enable **Allow compatible format conversion for unsupported formats** if your device cannot play the original format. The setting applies when the next song opens.
 - Turn **Spatial sound** off.
 

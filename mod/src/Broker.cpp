@@ -1,6 +1,9 @@
 #include "BoundedLog.h"
 #include "IpcProtocol.h"
 #include "IpcTransport.h"
+#include "audio_v2/ResamplingPolicy.h"
+
+#include <wrl/client.h>
 
 #include <windows.h>
 #include <appmodel.h>
@@ -67,6 +70,69 @@ bool WriteAllowResampling(bool enabled) {
 }
 
 using namespace ammod::ipc;
+
+const wchar_t* OverrideKey(std::uint16_t bits) {
+    return bits == 16 ? L"output_override_16" : L"output_override_24";
+}
+
+std::uint8_t ReadOutputOverride(std::uint16_t bits) {
+    wchar_t value[32]{};
+    GetPrivateProfileStringW(L"mod", OverrideKey(bits), L"", value,
+        static_cast<DWORD>(std::size(value)), BrokerIniPath().c_str());
+    return ammod::audio::ParseOutputOverride(bits, value).value_or(0);
+}
+
+bool WriteOutputOverride(std::uint16_t bits, std::uint8_t code) {
+    const auto path = BrokerIniPath();
+    const auto text = ammod::audio::kOutputOverrides[code].text;
+    if (!WritePrivateProfileStringW(L"mod", OverrideKey(bits), text.data(), path.c_str()))
+        return false;
+    (void)WritePrivateProfileStringW(nullptr, nullptr, nullptr, path.c_str());
+    return ReadOutputOverride(bits) == code;
+}
+
+// Probe without opening a second exclusive stream during playback.
+HRESULT ProbeOutputOverride(const Message& status, std::uint16_t bits, std::uint8_t code) {
+    using namespace ammod::audio_v2;
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(&enumerator));
+    if (FAILED(hr)) return hr;
+    ComPtr<IMMDevice> device;
+    const bool active = status.state == RuntimeState::Active;
+    if (active && status.endpointId[0]) {
+        if (status.endpointId[kEndpointIdChars - 1]) return E_INVALIDARG;
+        hr = enumerator->GetDevice(status.endpointId, &device);
+    } else {
+        hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+    }
+    if (FAILED(hr)) return hr;
+    ComPtr<IAudioClient> client;
+    hr = device->Activate(__uuidof(IAudioClient), CLSCTX_INPROC_SERVER, nullptr,
+                          reinterpret_cast<void**>(client.GetAddressOf()));
+    if (FAILED(hr)) return hr;
+
+    // With no song rate, require at least one supported rate. Opening an
+    // actual stream always probes again at its own sample rate.
+    const auto rate = active ? status.activeSampleRate : 0u;
+    const auto rates = SelectOutputSampleRates(rate ? rate : 44100u, !rate);
+    const auto tuple = ammod::audio::kOutputOverrides[code].format;
+    const bool compatible = status.allowResampling != 0;
+    HRESULT result = AUDCLNT_E_UNSUPPORTED_FORMAT;
+    for (std::size_t i = 0; i < rates.count; ++i) {
+        const PcmFormat format{rates.values[i], 2, tuple.validBits, tuple.containerBits,
+                               PcmEncoding::SignedInteger, true, bits};
+        for (unsigned d = 0; d < WasapiDeclarationCount(format, compatible); ++d) {
+            WAVEFORMATEXTENSIBLE wave{};
+            if (!MakeWasapiFormat(format, wave, compatible, d)) return E_INVALIDARG;
+            hr = client->IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &wave.Format, nullptr);
+            if (hr == S_OK) return S_OK;
+            if (FAILED(hr) && hr != AUDCLNT_E_UNSUPPORTED_FORMAT) result = hr;
+        }
+    }
+    return result;
+}
 
 struct Client {
     HANDLE pipe{};
@@ -824,9 +890,60 @@ void PublishStatus(HANDLE source) {
     Broadcast(status, source);
 }
 
+void HandleOutputOverride(const Message& incoming, HANDLE source) {
+    if (incoming.role != Role::Ui && incoming.role != Role::Controller) return;
+    Message status{};
+    {
+        std::lock_guard lock(g_mutex);
+        if (std::none_of(g_clients.begin(), g_clients.end(), [&](const Client& client) {
+                return client.pipe == source && client.role == incoming.role && client.pid == incoming.senderPid;
+            })) return;
+        status = g_status;
+    }
+
+    const std::uint16_t bits = incoming.type == MessageType::SetOutputOverride16 ? 16 : 24;
+    const auto code = bits == 16 ? incoming.outputOverrides.for16 : incoming.outputOverrides.for24;
+    auto reply = NewMessage(MessageType::OutputOverrideResult, Role::Broker);
+    reply.requestId = incoming.requestId;
+    if (status.state == RuntimeState::Active) reply.activeSampleRate = status.activeSampleRate;
+    if (!ammod::audio::IsOutputOverrideValid(bits, code)) {
+        reply.hresult = E_INVALIDARG;
+    } else if (code) {
+        // Keep driver calls outside g_mutex. Clearing must also work offline.
+        reply.hresult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (SUCCEEDED(reply.hresult)) {
+            reply.hresult = ProbeOutputOverride(status, bits, code);
+            CoUninitialize();
+        }
+    }
+    if (reply.hresult == S_OK) {
+        std::lock_guard lock(g_mutex);
+        const bool active = status.state == RuntimeState::Active;
+        if (code && (active != (g_status.state == RuntimeState::Active) ||
+            g_status.allowResampling != status.allowResampling ||
+            (active && (g_status.activeSampleRate != status.activeSampleRate ||
+                wcsncmp(g_status.endpointId, status.endpointId, kEndpointIdChars) != 0)))) {
+            reply.hresult = HRESULT_FROM_WIN32(ERROR_RETRY);
+        } else if (!WriteOutputOverride(bits, code)) {
+            reply.hresult = HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+        } else {
+            auto& overrides = g_status.outputOverrides;
+            (bits == 16 ? overrides.for16 : overrides.for24) = code;
+            ++g_status.generation;
+        }
+    }
+    if (reply.hresult == S_OK) PublishStatus(source);
+    WriteMessage(source, reply);
+}
+
 void HandleMessage(const Message& incoming, HANDLE source) {
     Log(L"handle type=" + std::to_wstring(static_cast<unsigned>(incoming.type)) +
         L" role=" + std::to_wstring(static_cast<unsigned>(incoming.role)));
+    if (incoming.type == MessageType::SetOutputOverride16 ||
+        incoming.type == MessageType::SetOutputOverride24) {
+        HandleOutputOverride(incoming, source);
+        return;
+    }
     if (incoming.type == MessageType::TransportIntent &&
         (incoming.role == Role::Ui || incoming.role == Role::Controller)) {
         {
@@ -899,7 +1016,10 @@ void HandleMessage(const Message& incoming, HANDLE source) {
             const auto persistedIntent = g_status.enabledIntent;
             const auto persistedHardwareBufferMs = g_status.hardwareBufferMs;
             const auto persistedAllowResampling = g_status.allowResampling;
+            const auto persistedOverrides = g_status.outputOverrides;
             g_status = incoming;
+            g_status.minor = kProtocolMinor;
+            g_status.outputOverrides = persistedOverrides;
             g_status.type = MessageType::StatusChanged;
             g_status.role = Role::Broker;
             g_status.generation = generation;
@@ -920,7 +1040,10 @@ void HandleMessage(const Message& incoming, HANDLE source) {
             const auto persistedIntent = g_status.enabledIntent;
             const auto persistedHardwareBufferMs = g_status.hardwareBufferMs;
             const auto persistedAllowResampling = g_status.allowResampling;
+            const auto persistedOverrides = g_status.outputOverrides;
             g_status = incoming;
+            g_status.minor = kProtocolMinor;
+            g_status.outputOverrides = persistedOverrides;
             g_status.type = MessageType::StatusChanged;
             g_status.role = Role::Broker;
             g_status.generation = generation;
@@ -1066,6 +1189,7 @@ int wmain() {
     g_status.enabledIntent = _wcsicmp(savedMode, L"exclusive") == 0 ? 1 : 0;
     g_status.hardwareBufferMs = ReadHardwareBufferMs();
     g_status.allowResampling = ReadAllowResampling() ? 1 : 0;
+    g_status.outputOverrides = {ReadOutputOverride(16), ReadOutputOverride(24)};
     g_status.state = g_status.enabledIntent ? RuntimeState::WaitingForStream : RuntimeState::Off;
     Log(L"companion started pid=" + std::to_wstring(GetCurrentProcessId()) +
         L" persistedIntent=" + std::to_wstring(g_status.enabledIntent) +

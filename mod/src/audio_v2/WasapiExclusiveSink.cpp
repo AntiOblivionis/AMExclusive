@@ -147,7 +147,7 @@ HRESULT WasapiExclusiveSink::InitializeClient() noexcept {
     }
     const auto candidates = SelectEndpointFormats(sourceFormat,
         config_.formatCandidateCount == 0 ? &sourceFormat : config_.formatCandidates.data(),
-        candidateCount, config_.allowResampling, deviceRateHint);
+        candidateCount, config_.allowResampling, deviceRateHint, config_.fixedOutputDepth);
     // periodFrames belongs to the source format. Preserve its duration across
     // output rates; alignment retries below use the negotiated endpoint rate.
     const auto requested = config_.periodFrames
@@ -160,21 +160,14 @@ HRESULT WasapiExclusiveSink::InitializeClient() noexcept {
         // Some stereo drivers accept only a legacy WAVEFORMATEX declaration.
         // Probe alternative declarations only in compatibility mode, retaining
         // the exact same PCM contract and exclusive initialization for each.
-        const unsigned declarations = config_.allowResampling ? 3u : 1u;
+        const auto declarations = WasapiDeclarationCount(config_.format, config_.allowResampling);
         for (unsigned declaration = 0; declaration < declarations && !initialized; ++declaration) {
-            if (declaration == 2 && config_.format.validBits != config_.format.containerBits) continue;
             if (candidateIndex != 0 || declaration != 0) {
                 const HRESULT activate = ActivateClient();
                 if (FAILED(activate)) return finish(activate);
             }
-            if (!MakeWasapiFormat(config_.format, waveFormat_, config_.allowResampling))
+            if (!MakeWasapiFormat(config_.format, waveFormat_, config_.allowResampling, declaration))
                 return finish(E_INVALIDARG);
-            if (declaration == 1) waveFormat_.dwChannelMask = 0;
-            if (declaration == 2) {
-                waveFormat_.Format.wFormatTag = config_.format.encoding == PcmEncoding::IeeeFloat
-                    ? WAVE_FORMAT_IEEE_FLOAT : WAVE_FORMAT_PCM;
-                waveFormat_.Format.cbSize = 0;
-            }
 
             REFERENCE_TIME period = requested;
             bool unsupported = false;

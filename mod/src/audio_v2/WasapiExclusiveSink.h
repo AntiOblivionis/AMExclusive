@@ -41,6 +41,7 @@ struct WasapiSinkConfig final {
     std::uint32_t periodFrames{};
     std::uint32_t alignmentRetries{2};
     bool allowResampling{};
+    bool fixedOutputDepth{};
     // One zero-filled device period before the first media packet. Opt-in
     // for an endpoint rebuilt after pause; never consume/drop source frames.
     bool primeWithSilence{};

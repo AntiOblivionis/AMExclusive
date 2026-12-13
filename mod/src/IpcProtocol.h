@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AudioErrors.h"
+#include "AudioFormatPolicy.h"
 
 #include <windows.h>
 #include <audioclient.h>
@@ -12,7 +13,7 @@ namespace ammod::ipc {
 
 inline constexpr std::uint32_t kMagic = 0x50494D41; // "AMIP" little-endian
 inline constexpr std::uint16_t kProtocolMajor = 2;
-inline constexpr std::uint16_t kProtocolMinor = 2;
+inline constexpr std::uint16_t kProtocolMinor = 3;
 inline constexpr std::size_t kEndpointIdChars = 256;
 inline constexpr std::size_t kEndpointNameChars = 128;
 inline constexpr std::size_t kFormatChars = 160;
@@ -43,6 +44,9 @@ enum class MessageType : std::uint16_t {
     TransportIntent = 9,
     SetHardwareBuffer = 10,
     SetAllowResampling = 11,
+    SetOutputOverride16 = 12,
+    SetOutputOverride24 = 13,
+    OutputOverrideResult = 14,
 };
 
 enum class RuntimeState : std::uint16_t {
@@ -110,7 +114,9 @@ struct Message {
     std::uint8_t enabledIntent{};
     // Protocol 2.1 uses a formerly reserved byte; 2.0 peers leave this false.
     std::uint8_t allowResampling{};
-    std::uint8_t reserved[6]{};
+    // Protocol 2.3 reuses six reserved bytes. Older peers send zeroes.
+    audio::OutputOverrides outputOverrides{};
+    std::uint32_t activeSampleRate{};
     wchar_t endpointId[kEndpointIdChars]{};
     wchar_t endpointName[kEndpointNameChars]{};
     wchar_t format[kFormatChars]{};

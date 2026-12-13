@@ -24,6 +24,7 @@
 #include "ApplePlayback.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <deque>
@@ -62,6 +63,12 @@ std::mutex g_uiTargetMutex;
 std::mutex g_transportMutex;
 HANDLE g_pipe{INVALID_HANDLE_VALUE};
 Message g_status{};
+struct OverrideAck {
+    GUID id{};
+    HRESULT result{E_PENDING};
+    std::uint32_t rate{};
+};
+std::array<OverrideAck, 2> g_overrideAcks{}; // guarded by g_statusMutex
 std::atomic<bool> g_connected{};
 std::atomic<bool> g_suppressToggle{};
 std::atomic<int> g_programmaticToggleValue{-1};
@@ -736,6 +743,114 @@ void ApplyResamplingStatus(const Controls::ToggleSwitch& toggle) {
     g_suppressResamplingToggle.store(false);
 }
 
+std::wstring OverrideHelp() {
+    return Localized(L"填写有效位数/容器位数（如 24/32），留空自动选择。下次打开歌曲时生效。",
+                     L"Enter valid bits/container bits (e.g. 24/32). Leave blank for automatic selection. Applies when the next song opens.");
+}
+
+std::wstring OverrideResultText(const OverrideAck& ack) {
+    if (ack.result == S_OK)
+        return Localized(L"已保存，下次打开歌曲时生效。", L"Saved. Applies when the next song opens.");
+    if (ack.result == AUDCLNT_E_UNSUPPORTED_FORMAT) {
+        if (!ack.rate)
+            return Localized(L"未保存，当前设备不支持此独占输出格式。",
+                             L"Not saved. This device does not support that exclusive format.");
+        const auto rate = std::to_wstring(ack.rate);
+        return Localized(L"未保存，当前设备在 " + rate + L" Hz 下不支持此独占输出格式。",
+                         L"Not saved. This device does not support that exclusive format at " + rate + L" Hz.");
+    }
+    if (ack.result == HRESULT_FROM_WIN32(ERROR_WRITE_FAULT))
+        return Localized(L"保存失败，无法写入设置。", L"Could not write the settings file.");
+    if (ack.result == HRESULT_FROM_WIN32(ERROR_RETRY))
+        return Localized(L"播放状态已更改，请重新确认。", L"Playback changed. Please apply again.");
+    if (ack.result == E_PENDING)
+        return Localized(L"未收到保存确认，请重试。", L"Save not confirmed. Please try again.");
+    return Localized(L"未保存，无法检查当前播放设备，请重试。",
+                     L"Not saved. Could not check the current playback device. Please try again.");
+}
+
+struct OverrideEditor {
+    std::uint16_t bits{};
+    weak_ref<Controls::TextBox> input;
+    weak_ref<Controls::Button> apply;
+    weak_ref<Controls::TextBlock> description;
+    std::uint8_t saved{UINT8_MAX};
+    GUID request{};
+    ULONGLONG deadline{};
+
+    void Commit() {
+        auto box = input.get();
+        auto button = apply.get();
+        auto label = description.get();
+        if (!box || !button || !label || deadline) return;
+        const auto text = box.Text();
+        const auto code = ammod::audio::ParseOutputOverride(bits, {text.c_str(), text.size()});
+        if (!code) {
+            label.Text(bits == 16
+                ? Localized(L"请输入 16/16、16/24、16/32、24/24、24/32、32/32 或留空。",
+                            L"Enter 16/16, 16/24, 16/32, 24/24, 24/32, 32/32 or leave blank.")
+                : Localized(L"请输入 24/24、24/32、32/32 或留空。",
+                            L"Enter 24/24, 24/32, 32/32 or leave blank."));
+            return;
+        }
+        auto message = NewMessage(bits == 16 ? MessageType::SetOutputOverride16 :
+                                               MessageType::SetOutputOverride24, Role::Ui);
+        message.uiPid = GetCurrentProcessId();
+        (bits == 16 ? message.outputOverrides.for16 : message.outputOverrides.for24) = *code;
+        request = message.requestId;
+        {
+            std::lock_guard lock(g_statusMutex);
+            g_overrideAcks[bits == 16 ? 0 : 1] = OverrideAck{request};
+        }
+        if (!TrySendConnectedMessage(message)) {
+            label.Text(Localized(L"未连接到独占音频组件，请重试。",
+                                 L"Audio service disconnected. Please try again."));
+            return;
+        }
+        deadline = GetTickCount64() + 8000;
+        box.IsEnabled(false);
+        button.IsEnabled(false);
+        label.Text(Localized(L"正在保存…", L"Saving…"));
+    }
+
+    void Refresh() {
+        auto box = input.get();
+        auto button = apply.get();
+        auto label = description.get();
+        if (!box || !button || !label) return;
+        OverrideAck ack{};
+        std::uint8_t code{};
+        {
+            std::lock_guard lock(g_statusMutex);
+            code = ammod::audio::OverrideForSource(g_status.outputOverrides, bits);
+            const auto& current = g_overrideAcks[bits == 16 ? 0 : 1];
+            if (deadline && IsEqualGUID(current.id, request)) ack = current;
+        }
+        if (deadline) {
+            if (ack.result == E_PENDING && g_connected.load() && GetTickCount64() < deadline) return;
+            deadline = 0;
+            box.IsEnabled(true);
+            button.IsEnabled(true);
+            label.Text(OverrideResultText(ack));
+        }
+        // Repeated status ticks must not replace unsubmitted edits.
+        if (saved != code) {
+            box.Text(ammod::audio::kOutputOverrides[code].text.data());
+            saved = code;
+        }
+    }
+};
+
+// Settings pages may be cached and revisited. The Apply handler owns each
+// editor. Only resolve its weak XAML references on the owning dispatcher.
+thread_local std::vector<std::weak_ptr<OverrideEditor>> g_overrideEditors;
+
+void RefreshOutputOverrides() {
+    std::erase_if(g_overrideEditors, [](const auto& editor) { return editor.expired(); });
+    for (const auto& weak : g_overrideEditors)
+        if (auto editor = weak.lock()) editor->Refresh();
+}
+
 void ApplyHardwareBufferStatus(const Controls::TextBox& input) {
     if (!input) return;
     const bool empty = input.Text().empty();
@@ -1327,6 +1442,7 @@ void RememberToggle(const Controls::ToggleSwitch& toggle) {
                 }
                 if (auto control = target.get()) ApplyStatus(control);
                 if (auto input = hardwareBuffer.get()) ApplyHardwareBufferStatus(input);
+                RefreshOutputOverrides();
                 if (auto control = resampling.get()) ApplyResamplingStatus(control);
                 if (auto card = outputFormat.get()) ApplyOutputFormatStatus(card);
             } catch (const winrt::hresult_error& error) {
@@ -1646,6 +1762,86 @@ Controls::Border CreateSettingsCard(const Controls::Border& appearance,
     card.MinHeight(appearance.MinHeight());
     card.MaxWidth(appearance.MaxWidth());
     return card;
+}
+
+Controls::Border CreateInputCard(const Controls::Border& card, const wchar_t* name,
+                                 const Controls::StackPanel& labels, const Controls::TextBox& input,
+                                 const Controls::Button& apply) {
+    Controls::ColumnDefinition labelColumn;
+    labelColumn.Width(Xaml::GridLength{1.0, Xaml::GridUnitType::Star});
+    Controls::ColumnDefinition inputColumn;
+    inputColumn.Width(Xaml::GridLength{1.0, Xaml::GridUnitType::Auto});
+    Controls::Grid content;
+    content.ColumnDefinitions().Append(labelColumn);
+    content.ColumnDefinitions().Append(inputColumn);
+    content.Children().Append(labels);
+    Controls::StackPanel right;
+    right.Orientation(Controls::Orientation::Horizontal);
+    right.Spacing(8.0);
+    right.VerticalAlignment(Xaml::VerticalAlignment::Center);
+    right.Children().Append(input);
+    right.Children().Append(apply);
+    Controls::Grid::SetColumn(right, 1);
+    content.Children().Append(right);
+    return CreateSettingsCard(card, name, content);
+}
+
+Controls::Border CreateOutputOverrideCard(const Controls::Border& card,
+    const std::vector<Controls::TextBlock>& nativeText, std::uint16_t bits) {
+    const auto name = std::to_wstring(bits) +
+        Localized(L"bit 歌曲输出位深覆写", L"-bit song output depth override");
+    Controls::TextBlock title;
+    title.Text(name);
+    title.TextWrapping(Xaml::TextWrapping::Wrap);
+    Controls::TextBlock description;
+    description.Text(OverrideHelp());
+    description.TextWrapping(Xaml::TextWrapping::Wrap);
+    if (!nativeText.empty()) title.Style(nativeText[0].Style());
+    if (nativeText.size() > 1) description.Style(nativeText[1].Style());
+    Controls::StackPanel labels;
+    labels.VerticalAlignment(Xaml::VerticalAlignment::Center);
+    labels.Children().Append(title);
+    labels.Children().Append(description);
+
+    Controls::TextBox input;
+    input.Name(bits == 16 ? L"AMExclusiveOverride16Input" : L"AMExclusiveOverride24Input");
+    input.Width(96.0);
+    input.TextAlignment(Xaml::TextAlignment::Right);
+    input.VerticalAlignment(Xaml::VerticalAlignment::Center);
+    input.PlaceholderText(Localized(L"自动", L"Auto"));
+    Automation::AutomationProperties::SetName(input, name);
+    Automation::AutomationProperties::SetHelpText(input, OverrideHelp());
+    Controls::Button apply;
+    apply.Content(box_value(Localized(L"确定", L"Apply")));
+    apply.MinWidth(72.0);
+    apply.VerticalAlignment(Xaml::VerticalAlignment::Center);
+    auto editor = std::make_shared<OverrideEditor>();
+    editor->bits = bits;
+    editor->input = make_weak(input);
+    editor->apply = make_weak(apply);
+    editor->description = make_weak(description);
+    editor->Refresh();
+    g_overrideEditors.emplace_back(editor);
+    input.TextChanged([editor](auto&&, auto&&) {
+        try {
+            if (editor->deadline) return;
+            auto box = editor->input.get();
+            auto label = editor->description.get();
+            if (box && label && box.FocusState() != Xaml::FocusState::Unfocused)
+                label.Text(OverrideHelp());
+        } catch (...) {
+            Log(L"output depth override hint refresh failed");
+        }
+    });
+    apply.Click([editor](auto&&, auto&&) {
+        try {
+            editor->Commit();
+        } catch (...) {
+            Log(L"output depth override apply failed");
+        }
+    });
+    return CreateInputCard(card, bits == 16 ? L"AMExclusiveOverride16Card" : L"AMExclusiveOverride24Card",
+                           labels, input, apply);
 }
 
 std::pair<Controls::Border, Controls::ToggleSwitch> CreateResamplingCard(
@@ -2060,41 +2256,15 @@ bool AttachOrRefreshToggle(const Xaml::DependencyObject& page) {
             }
         });
 
-        Controls::ColumnDefinition bufferLabelColumn;
-        bufferLabelColumn.Width(Xaml::GridLength{1.0, Xaml::GridUnitType::Star});
-        Controls::ColumnDefinition bufferInputColumn;
-        bufferInputColumn.Width(Xaml::GridLength{1.0, Xaml::GridUnitType::Auto});
-        Controls::Grid bufferContent;
-        bufferContent.ColumnDefinitions().Append(bufferLabelColumn);
-        bufferContent.ColumnDefinitions().Append(bufferInputColumn);
-        bufferContent.Children().Append(bufferLabels);
-        Controls::StackPanel bufferRightSide;
-        bufferRightSide.Orientation(Controls::Orientation::Horizontal);
-        bufferRightSide.Spacing(8.0);
-        bufferRightSide.VerticalAlignment(Xaml::VerticalAlignment::Center);
-        bufferRightSide.Children().Append(bufferInput);
-        bufferRightSide.Children().Append(bufferApply);
-        Controls::Grid::SetColumn(bufferRightSide, 1);
-        bufferContent.Children().Append(bufferRightSide);
-
-        Controls::Border bufferCard;
-        bufferCard.Name(L"AMExclusiveHardwareBufferCard");
-        bufferCard.Child(bufferContent);
-        bufferCard.Background(card.Background());
-        bufferCard.BorderBrush(card.BorderBrush());
-        bufferCard.BorderThickness(card.BorderThickness());
-        bufferCard.CornerRadius(card.CornerRadius());
-        bufferCard.Padding(card.Padding());
-        bufferCard.Margin(card.Margin());
-        bufferCard.HorizontalAlignment(card.HorizontalAlignment());
-        bufferCard.VerticalAlignment(card.VerticalAlignment());
-        bufferCard.MinHeight(card.MinHeight());
-        bufferCard.MaxWidth(card.MaxWidth());
+        auto bufferCard = CreateInputCard(card, L"AMExclusiveHardwareBufferCard",
+                                          bufferLabels, bufferInput, bufferApply);
+        auto override16 = CreateOutputOverrideCard(card, nativeText, 16);
+        auto override24 = CreateOutputOverrideCard(card, nativeText, 24);
         auto [resamplingCard, resamplingToggle] = CreateResamplingCard(card, toggle, nativeText);
         auto formatCard = CreateOutputFormatCard(card, nativeText);
         // Construct all cards before publishing any. If an append fails, only
         // remove this batch, so the next readiness callback can retry cleanly.
-        const Xaml::UIElement cards[]{card, bufferCard, resamplingCard, formatCard};
+        const Xaml::UIElement cards[]{card, bufferCard, override16, override24, resamplingCard, formatCard};
         auto children = target.Children();
         try {
             for (const auto& item : cards) children.Append(item);
@@ -2115,6 +2285,7 @@ bool AttachOrRefreshToggle(const Xaml::DependencyObject& page) {
         ApplyResamplingStatus(resamplingToggle);
         Log(L"Exclusive mode settings card attached to PlaybackSettingsPage");
         Log(L"Hardware buffer settings card attached to PlaybackSettingsPage");
+        Log(L"Output depth override cards attached to PlaybackSettingsPage");
         Log(L"Resampling settings card attached to PlaybackSettingsPage");
         Log(L"Audio format settings card attached to PlaybackSettingsPage");
         return true;
@@ -2289,6 +2460,16 @@ DWORD WINAPI PipeThread(void*) {
                     continue;
                 }
                 break;
+            }
+            if (incoming.type == MessageType::OutputOverrideResult && incoming.role == Role::Broker) {
+                std::lock_guard lock(g_statusMutex);
+                for (auto& ack : g_overrideAcks) {
+                    if (IsEqualGUID(ack.id, incoming.requestId)) {
+                        ack.result = incoming.hresult;
+                        ack.rate = incoming.activeSampleRate;
+                    }
+                }
+                continue;
             }
             if (incoming.type == MessageType::StatusChanged) {
                 if (incoming.generation < lastStatusGeneration) {

@@ -1962,7 +1962,8 @@ void SendAgentEvent(ammod::ipc::MessageType type, ammod::ipc::RuntimeState state
                     ammod::ipc::ErrorCategory category = ammod::ipc::ErrorCategory::None,
                     const std::wstring& detail = {},
                     const std::wstring& displayFormat = {},
-                    std::uint64_t contextToken = 0, std::uint64_t eventEpoch = 0) {
+                    std::uint64_t contextToken = 0, std::uint64_t eventEpoch = 0,
+                    std::uint32_t activeSampleRate = 0) {
     using namespace ammod::ipc;
     if (!g_ipcConnected.load()) return;
     auto message = NewMessage(type, Role::Agent);
@@ -1971,6 +1972,7 @@ void SendAgentEvent(ammod::ipc::MessageType type, ammod::ipc::RuntimeState state
     message.enabledIntent = enabled ? 1 : 0;
     message.hresult = hr;
     message.error = category;
+    message.activeSampleRate = activeSampleRate;
     CopyText(message.endpointId, endpoint);
     CopyText(message.format, displayFormat.empty() ? FormatText(format) : displayFormat);
     CopyText(message.detail, detail);
@@ -2051,10 +2053,10 @@ void AudioCoreRuntimeEventCallback(void*, const ammod::audio_v2::AudioCoreRuntim
             L" floatOutput=" + std::to_wstring(floatOutput) +
             (converted ? L" bitPerfect=0" : L""));
         SendAgentEvent(ammod::ipc::MessageType::StatusChanged,
-                       ammod::ipc::RuntimeState::Active, true, {}, nullptr, S_OK,
+                       ammod::ipc::RuntimeState::Active, true, snapshot.endpointId, nullptr, S_OK,
                        ammod::ipc::ErrorCategory::None,
                        (floatOutput || !sourceMappingExact) ? L"converted" : depthReduced ? (resampled ? L"resampled-requantized" : L"requantized") :
-                           (resampled ? L"resampled" : L"native"), displayFormat, snapshot.contextToken, snapshot.epoch);
+                           (resampled ? L"resampled" : L"native"), displayFormat, snapshot.contextToken, snapshot.epoch, format.sampleRate);
         break;
     }
     case ammod::audio_v2::AudioCoreRuntimeEvent::Faulted: {
@@ -3788,6 +3790,7 @@ DWORD WINAPI PipeClientLoop(void*) {
                     ? incoming.hardwareBufferMs : 20u;
                 g_audioCoreRuntime.SetHardwareBufferMilliseconds(hardwareBufferMs);
                 g_audioCoreRuntime.SetAllowResampling(incoming.allowResampling != 0);
+                g_audioCoreRuntime.SetOutputOverrides(incoming.outputOverrides);
                 g_ipcEnabled.store(enabled, std::memory_order_release);
                 if (!enabled) g_nativeP0Puller.DisableForUiOff();
                 g_audioCoreGate.SetUiEnabled(enabled);

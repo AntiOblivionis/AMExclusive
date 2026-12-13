@@ -67,10 +67,21 @@ struct EndpointFormatCandidates final {
 
 inline EndpointFormatCandidates SelectEndpointFormats(
     const PcmFormat& source, const PcmFormat* native, std::uint32_t nativeCount,
-    bool allowConversion, std::uint32_t deviceRateHint = 0) noexcept {
+    bool allowConversion, std::uint32_t deviceRateHint = 0,
+    bool fixedOutputDepth = false) noexcept {
     EndpointFormatCandidates result{};
     if (!IsValidFormat(source) || !native || nativeCount == 0 ||
         nativeCount > kMaxFormatCandidates) return result;
+    if (fixedOutputDepth) {
+        // Compatibility may change the sample rate, never the user's PCM tuple.
+        const auto rates = SelectOutputSampleRates(source.sampleRate, allowConversion, deviceRateHint);
+        for (std::size_t i = 0; i < rates.count; ++i) {
+            auto candidate = native[0];
+            candidate.sampleRate = rates.values[i];
+            result.values[result.count++] = candidate;
+        }
+        return result;
+    }
     const auto sourceBits = EffectiveSourceValidBits(source);
     const auto appendFloat = [&](std::uint32_t rate) {
         auto candidate = source;
