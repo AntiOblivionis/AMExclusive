@@ -25,6 +25,8 @@ AMExclusive (AME) is an open-source project designed specifically for Apple Musi
 - Verified package/framework build `1.1540.23042.0` x64
 - Apple Music for Windows file version `1.7.0.155`
 - Verified package/framework build `1.1792.39682.0` x64
+- Apple Music for Windows file version `1.7.3.57`
+- Verified package/framework build `1.1795.14598.0` x64
 
 This project has only been validated with the development and test versions listed above. Its behavior on other Apple Music versions is not guaranteed.
 

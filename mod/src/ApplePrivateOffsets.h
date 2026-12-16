@@ -14,8 +14,8 @@ namespace ammod::apple_private {
 namespace verified_build {
 // Supported Apple Music builds; the authoritative per-build fingerprints live in
 // core_media_filter::kCoreMediaBuilds and agent_stack::kLocalSeekFingerprints.
-inline constexpr wchar_t kAppleMusicFileVersion[] = L"1.6.4.90 / 1.7.0.155";
-inline constexpr wchar_t kPackageVersion[] = L"1.1540.23042.0 / 1.1792.39682.0";
+inline constexpr wchar_t kAppleMusicFileVersion[] = L"1.6.4.90 / 1.7.0.155 / 1.7.3.57";
+inline constexpr wchar_t kPackageVersion[] = L"1.1540.23042.0 / 1.1792.39682.0 / 1.1795.14598.0";
 inline constexpr wchar_t kArchitecture[] = L"x64";
 } // namespace verified_build
 
@@ -64,12 +64,17 @@ struct CoreMediaBuild final {
     std::uint32_t strictConstructorPriority;
 };
 
-inline constexpr std::array<CoreMediaBuild, 2> kCoreMediaBuilds{{
+inline constexpr std::array<CoreMediaBuild, 3> kCoreMediaBuilds{{
     // Apple Music 1.6.4.90 / package-framework 1.1540.23042.0
     {L"1.6.4.90", L"1.1540.23042.0", 0x006CA8E0, 0x006E2F10,
      kSimpleApplyPrologue, kTreeApplyPrologue, 0x375},
     // Apple Music 1.7.0.155 / package-framework 1.1792.39682.0
     {L"1.7.0.155", L"1.1792.39682.0", 0x007DC3A0, 0x007F4A60,
+     kSimpleApplyPrologue, kTreeApplyPrologue, 0x375},
+    // Apple Music 1.7.3.57 / package-framework 1.1795.14598.0
+    //   simple class table 0x119E538 -> methods 0x119E6A0 -> apply slot 0x18 = 0x7DC6D0
+    //   tree   class table 0x119E820 -> methods 0x119E8A0 -> apply slot 0x20 = 0x7F4D90
+    {L"1.7.3.57", L"1.1795.14598.0", 0x007DC6D0, 0x007F4D90,
      kSimpleApplyPrologue, kTreeApplyPrologue, 0x375},
 }};
 } // namespace core_media_filter
@@ -96,11 +101,16 @@ struct LocalSeekFingerprint final {
     std::array<std::uintptr_t, 2> frame2;
 };
 
-inline constexpr std::array<LocalSeekFingerprint, 3> kLocalSeekFingerprints{{
+inline constexpr std::array<LocalSeekFingerprint, 4> kLocalSeekFingerprints{{
     {L"1.6.4.90", 0x0040B9FA, 0x0082F6BC, {0x00B1E8AD, 0x00B1E972}},
     {L"1.7.0.155", 0x00435FE6, 0x008669AB, {0x00B5BCA1, 0x00B5BD64}},
     // Static 1.7.0.156 seek candidate; live seek validation is pending.
     {L"1.7.0.156", 0x00435FE6, 0x008669AB, {0x00B5BD15, 0x00B5BDD8}},
+    // Static 1.7.3.57 seek candidate; live seek validation is pending.
+    //   frame0 = return into 'audc' reset wrapper (0x437114 + 0x26)
+    //   frame1 = return into 'adec' decoder method (0x86BF44 + 0x19F)
+    //   frame2 = return into seek handler (0xB66E48 + 0x139 / 0x1FC)
+    {L"1.7.3.57", 0x0043713A, 0x0086C0E3, {0x00B66F81, 0x00B67044}},
 }};
 
 inline bool MatchesLocalSeekReset(std::uintptr_t frame0, std::uintptr_t frame1,
