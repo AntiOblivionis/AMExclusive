@@ -146,6 +146,27 @@ using AudioUnitInitializeFn = AppleOSStatus(__cdecl*)(void*);
 using AudioUnitUninitializeFn = AppleOSStatus(__cdecl*)(void*);
 using AudioUnitRenderFn = AppleOSStatus(__cdecl*)(
     void*, std::uint32_t*, const void*, std::uint32_t, std::uint32_t, void*);
+
+using AudioQueueNewOutputFn = AppleOSStatus(__cdecl*)(
+    const AudioStreamBasicDescription*, void*, void*, void*, void*, std::uint32_t, void**);
+using AudioQueueSetPropertyFn = AppleOSStatus(__cdecl*)(
+    void*, std::uint32_t, const void*, std::uint32_t);
+using AudioQueueGetPropertyFn = AppleOSStatus(__cdecl*)(
+    void*, std::uint32_t, void*, std::uint32_t*);
+using AudioQueueEnqueueBufferWithParametersFn = AppleOSStatus(__cdecl*)(
+    void*, void*, std::uint32_t, const AppleAudioStreamPacketDescription*,
+    std::uint32_t, std::uint32_t, std::uint32_t, const void*,
+    const AppleAudioTimeStamp*, AppleAudioTimeStamp*);
+using AudioQueuePrimeFn = AppleOSStatus(__cdecl*)(void*, std::uint32_t, std::uint32_t*);
+using AudioQueueStartFn = AppleOSStatus(__cdecl*)(void*, const AppleAudioTimeStamp*);
+using AudioQueuePauseFn = AppleOSStatus(__cdecl*)(void*);
+using AudioQueueStopFn = AppleOSStatus(__cdecl*)(void*, std::uint8_t);
+using AudioQueueResetFn = AppleOSStatus(__cdecl*)(void*);
+using AudioQueueDisposeFn = AppleOSStatus(__cdecl*)(void*, std::uint8_t);
+using AudioQueueGetCurrentTimeFn = AppleOSStatus(__cdecl*)(
+    void*, void*, AppleAudioTimeStamp*, std::uint8_t*);
+using AudioQueueDeviceGetCurrentTimeFn = AppleOSStatus(__cdecl*)(
+    void*, AppleAudioTimeStamp*);
 using AVCFSetPreferredMaximumSampleRateFn = void(__cdecl*)(void*, double);
 using AVCFSetVariantPreferencesFn = void(__cdecl*)(void*, std::uint32_t);
 using FigAlternateEligibleLosslessFilterCreateFn = AppleOSStatus(__cdecl*)(
@@ -218,6 +239,20 @@ AudioOutputUnitStartFn g_v2OriginalAudioOutputUnitStart{};
 AudioOutputUnitStopFn g_v2OriginalAudioOutputUnitStop{};
 AudioUnitInitializeFn g_v2OriginalAudioUnitInitialize{};
 AudioUnitUninitializeFn g_v2OriginalAudioUnitUninitialize{};
+AudioQueueNewOutputFn g_v2OriginalAudioQueueNewOutput{};
+AudioQueueSetPropertyFn g_v2OriginalAudioQueueSetProperty{};
+AudioQueueGetPropertyFn g_v2OriginalAudioQueueGetProperty{};
+AudioQueueEnqueueBufferWithParametersFn g_v2OriginalAudioQueueEnqueueWithParams{};
+AudioQueuePrimeFn g_v2OriginalAudioQueuePrime{};
+AudioQueueStartFn g_v2OriginalAudioQueueStart{};
+AudioQueuePauseFn g_v2OriginalAudioQueuePause{};
+AudioQueueStopFn g_v2OriginalAudioQueueStop{};
+AudioQueueResetFn g_v2OriginalAudioQueueReset{};
+AudioQueueDisposeFn g_v2OriginalAudioQueueDispose{};
+AudioQueueGetCurrentTimeFn g_v2OriginalAudioQueueGetCurrentTime{};
+AudioQueueDeviceGetCurrentTimeFn g_v2OriginalAudioQueueDeviceGetCurrentTime{};
+thread_local std::uint32_t g_tlsInAudioQueueNewOutput{};
+thread_local void* g_tlsAudioQueueNewConverter{};
 std::atomic<bool> g_audioCoreV2HooksInstalled{};
 // Diagnostic-only native acquisition trace. It is disabled by default and is
 // intentionally independent of the UI/audio-core gate. When enabled, the v2
@@ -2422,6 +2457,11 @@ AppleOSStatus __cdecl HookV2AudioConverterNew(const AudioStreamBasicDescription*
             AppleFormatText(destination) + L"}");
     }
     if (result == 0 && converter && *converter && g_audioCoreRuntime.UiEnabled()) {
+        if (g_tlsInAudioQueueNewOutput != 0 && source &&
+            source->mFormatID != 0x6C70636Du) {
+            g_tlsAudioQueueNewConverter = *converter;
+        }
+        g_audioCoreRuntime.BindConverterToCurrentAq(*converter);
         ObserveDecodedSourceFormat(source, destination, *converter, _ReturnAddress());
         (void)CreateV2LocalQueue(*converter, source, destination);
         const auto sourceView = ApplePcmFormatViewFromAsbd(source);
@@ -2461,6 +2501,11 @@ AppleOSStatus __cdecl HookV2AudioConverterNewSpecific(
             AppleFormatText(destination) + L"}");
     }
     if (result == 0 && converter && *converter && g_audioCoreRuntime.UiEnabled()) {
+        if (g_tlsInAudioQueueNewOutput != 0 && source &&
+            source->mFormatID != 0x6C70636Du) {
+            g_tlsAudioQueueNewConverter = *converter;
+        }
+        g_audioCoreRuntime.BindConverterToCurrentAq(*converter);
         ObserveDecodedSourceFormat(source, destination, *converter, _ReturnAddress());
         (void)CreateV2LocalQueue(*converter, source, destination);
         const auto sourceView = ApplePcmFormatViewFromAsbd(source);
@@ -2508,6 +2553,9 @@ AppleOSStatus __cdecl HookV2AudioConverterSetProperty(void* converter,
             CaptureCurrentStackText(2, 6));
     }
     if (result == 0 && g_audioCoreRuntime.UiEnabled()) {
+        if (propertyId == 0x646D6763u) { // 'dmgc'
+            g_audioCoreRuntime.BindConverterToCurrentAq(converter);
+        }
         ObserveAudioConverterProperty(L"SetProperty", converter, propertyId, data, dataSize,
                                       result);
         constexpr std::uint32_t decompressionMagicCookie = 0x646D6763; // 'dmgc'
@@ -3328,6 +3376,230 @@ AppleOSStatus __cdecl HookV2AudioUnitUninitialize(void* unit) {
     return result;
 }
 
+std::int64_t CurrentQpcFrequency() noexcept {
+    static const std::int64_t freq = []() noexcept {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return f.QuadPart > 0 ? f.QuadPart : 10'000'000;
+    }();
+    return freq;
+}
+
+AppleOSStatus __cdecl HookV2AudioQueueNewOutput(
+    const AudioStreamBasicDescription* format, void* callback, void* userData,
+    void* runLoop, void* runLoopMode, std::uint32_t flags, void** outAq) {
+    if (ammod::ProcessExiting()) {
+        return g_v2OriginalAudioQueueNewOutput
+            ? g_v2OriginalAudioQueueNewOutput(format, callback, userData, runLoop, runLoopMode, flags, outAq)
+            : -1;
+    }
+    ++g_tlsInAudioQueueNewOutput;
+    g_tlsAudioQueueNewConverter = nullptr;
+    const auto result = g_v2OriginalAudioQueueNewOutput
+        ? g_v2OriginalAudioQueueNewOutput(format, callback, userData, runLoop, runLoopMode, flags, outAq)
+        : -1;
+    void* createdConverter = g_tlsAudioQueueNewConverter;
+    g_tlsAudioQueueNewConverter = nullptr;
+    --g_tlsInAudioQueueNewOutput;
+
+    if (result == 0 && outAq && *outAq) {
+        const double sr = format ? format->mSampleRate : 0.0;
+        const std::uint32_t fmtId = format ? format->mFormatID : 0u;
+        const std::uint32_t fpp = format ? format->mFramesPerPacket : 0u;
+        g_audioCoreRuntime.OnAudioQueueCreated(*outAq, sr, fmtId, fpp);
+        if (createdConverter) {
+            g_audioCoreRuntime.QueueLedger().BindConverterToAq(*outAq, createdConverter);
+        }
+    }
+    return result;
+}
+
+AppleOSStatus __cdecl HookV2AudioQueueSetProperty(
+    void* aq, std::uint32_t propertyId, const void* data, std::uint32_t dataSize) {
+    if (ammod::ProcessExiting()) {
+        return g_v2OriginalAudioQueueSetProperty
+            ? g_v2OriginalAudioQueueSetProperty(aq, propertyId, data, dataSize) : -1;
+    }
+    ammod::audio_v2::AudioQueueLedger::ScopedAqContext aqScope(aq);
+    return g_v2OriginalAudioQueueSetProperty
+        ? g_v2OriginalAudioQueueSetProperty(aq, propertyId, data, dataSize) : -1;
+}
+
+AppleOSStatus __cdecl HookV2AudioQueueGetProperty(
+    void* aq, std::uint32_t propertyId, void* outData, std::uint32_t* ioSize) {
+    if (ammod::ProcessExiting()) {
+        return g_v2OriginalAudioQueueGetProperty
+            ? g_v2OriginalAudioQueueGetProperty(aq, propertyId, outData, ioSize) : -1;
+    }
+    const auto result = g_v2OriginalAudioQueueGetProperty
+        ? g_v2OriginalAudioQueueGetProperty(aq, propertyId, outData, ioSize) : -1;
+    if (result == 0 && g_audioCoreRuntime.UiEnabled()) {
+        g_audioCoreRuntime.ClockSync().OnGetProperty(
+            aq, propertyId, outData, ioSize, CurrentQpc(), CurrentQpcFrequency(),
+            static_cast<std::uint32_t>(GetCurrentThreadId()));
+    }
+    return result;
+}
+
+AppleOSStatus __cdecl HookV2AudioQueueEnqueueBufferWithParameters(
+    void* aq, void* buffer, std::uint32_t numPackets,
+    const AppleAudioStreamPacketDescription* packetDescs,
+    std::uint32_t trimFramesAtStart, std::uint32_t trimFramesAtEnd,
+    std::uint32_t numParamValues, const void* paramValues,
+    const AppleAudioTimeStamp* inStartTime, AppleAudioTimeStamp* outActualStartTime) {
+    if (ammod::ProcessExiting()) {
+        return g_v2OriginalAudioQueueEnqueueWithParams
+            ? g_v2OriginalAudioQueueEnqueueWithParams(
+                  aq, buffer, numPackets, packetDescs, trimFramesAtStart, trimFramesAtEnd,
+                  numParamValues, paramValues, inStartTime, outActualStartTime)
+            : -1;
+    }
+    const auto result = g_v2OriginalAudioQueueEnqueueWithParams
+        ? g_v2OriginalAudioQueueEnqueueWithParams(
+              aq, buffer, numPackets, packetDescs, trimFramesAtStart, trimFramesAtEnd,
+              numParamValues, paramValues, inStartTime, outActualStartTime)
+        : -1;
+    if (result == 0 && aq) {
+        std::uint64_t variableTotalFrames = 0;
+        if (packetDescs && numPackets > 0 && numPackets <= 4096u) {
+            for (std::uint32_t i = 0; i < numPackets; ++i) {
+                variableTotalFrames += packetDescs[i].mVariableFramesInPacket;
+            }
+        }
+        g_audioCoreRuntime.OnAudioQueueEnqueue(
+            aq, numPackets, variableTotalFrames, trimFramesAtStart, trimFramesAtEnd);
+    }
+    return result;
+}
+
+AppleOSStatus __cdecl HookV2AudioQueuePrime(
+    void* aq, std::uint32_t numberOfFramesToPrepare, std::uint32_t* outNumberOfFramesPrepared) {
+    if (ammod::ProcessExiting()) {
+        return g_v2OriginalAudioQueuePrime
+            ? g_v2OriginalAudioQueuePrime(aq, numberOfFramesToPrepare, outNumberOfFramesPrepared)
+            : -1;
+    }
+    ammod::audio_v2::AudioQueueLedger::ScopedAqContext aqScope(aq);
+    const auto result = g_v2OriginalAudioQueuePrime
+        ? g_v2OriginalAudioQueuePrime(aq, numberOfFramesToPrepare, outNumberOfFramesPrepared)
+        : -1;
+    if (result == 0 && aq) {
+        g_audioCoreRuntime.OnAudioQueuePrimed(aq);
+    }
+    return result;
+}
+
+AppleOSStatus __cdecl HookV2AudioQueueStart(void* aq, const AppleAudioTimeStamp* startTime) {
+    if (ammod::ProcessExiting()) {
+        return g_v2OriginalAudioQueueStart ? g_v2OriginalAudioQueueStart(aq, startTime) : -1;
+    }
+    ammod::audio_v2::AudioQueueLedger::ScopedAqContext aqScope(aq);
+    if (aq) {
+        g_audioCoreRuntime.OnAudioQueueStarting(aq, CurrentQpc());
+    }
+    const auto result = g_v2OriginalAudioQueueStart
+        ? g_v2OriginalAudioQueueStart(aq, startTime) : -1;
+    if (result == 0 && aq) {
+        g_audioCoreRuntime.OnAudioQueueStarted(aq, CurrentQpc());
+    } else if (aq) {
+        g_audioCoreRuntime.OnAudioQueueStartFailed(aq);
+    }
+    return result;
+}
+
+AppleOSStatus __cdecl HookV2AudioQueuePause(void* aq) {
+    if (ammod::ProcessExiting()) {
+        return g_v2OriginalAudioQueuePause ? g_v2OriginalAudioQueuePause(aq) : -1;
+    }
+    const auto result = g_v2OriginalAudioQueuePause ? g_v2OriginalAudioQueuePause(aq) : -1;
+    if (result == 0 && aq) {
+        g_audioCoreRuntime.OnAudioQueuePaused(aq, CurrentQpc(), CurrentQpcFrequency());
+    }
+    return result;
+}
+
+AppleOSStatus __cdecl HookV2AudioQueueStop(void* aq, std::uint8_t immediate) {
+    if (ammod::ProcessExiting()) {
+        return g_v2OriginalAudioQueueStop ? g_v2OriginalAudioQueueStop(aq, immediate) : -1;
+    }
+    const auto result = g_v2OriginalAudioQueueStop
+        ? g_v2OriginalAudioQueueStop(aq, immediate) : -1;
+    if (result == 0 && aq) {
+        g_audioCoreRuntime.OnAudioQueueStopped(aq);
+    }
+    return result;
+}
+
+AppleOSStatus __cdecl HookV2AudioQueueReset(void* aq) {
+    if (ammod::ProcessExiting()) {
+        return g_v2OriginalAudioQueueReset ? g_v2OriginalAudioQueueReset(aq) : -1;
+    }
+    const auto result = g_v2OriginalAudioQueueReset ? g_v2OriginalAudioQueueReset(aq) : -1;
+    if (result == 0 && aq) {
+        g_audioCoreRuntime.OnAudioQueueReset(aq);
+    }
+    return result;
+}
+
+AppleOSStatus __cdecl HookV2AudioQueueDispose(void* aq, std::uint8_t immediate) {
+    if (ammod::ProcessExiting()) {
+        return g_v2OriginalAudioQueueDispose ? g_v2OriginalAudioQueueDispose(aq, immediate) : -1;
+    }
+    const auto result = g_v2OriginalAudioQueueDispose
+        ? g_v2OriginalAudioQueueDispose(aq, immediate) : -1;
+    if (aq) {
+        g_audioCoreRuntime.OnAudioQueueDisposed(aq);
+    }
+    return result;
+}
+
+AppleOSStatus __cdecl HookV2AudioQueueGetCurrentTime(
+    void* aq, void* timeline, AppleAudioTimeStamp* outTimeStamp, std::uint8_t* outDiscontinuity) {
+    if (ammod::ProcessExiting()) {
+        return g_v2OriginalAudioQueueGetCurrentTime
+            ? g_v2OriginalAudioQueueGetCurrentTime(aq, timeline, outTimeStamp, outDiscontinuity)
+            : -1;
+    }
+    const auto result = g_v2OriginalAudioQueueGetCurrentTime
+        ? g_v2OriginalAudioQueueGetCurrentTime(aq, timeline, outTimeStamp, outDiscontinuity)
+        : -1;
+    if (result == 0 && aq && outTimeStamp && g_audioCoreRuntime.UiEnabled()) {
+        ammod::audio_v2::AudioQueueClockSync::AudioTimeStampView view{
+            outTimeStamp->mSampleTime, outTimeStamp->mHostTime,
+            outTimeStamp->mRateScalar, outTimeStamp->mFlags};
+        g_audioCoreRuntime.ClockSync().OnGetCurrentTime(
+            aq, view, CurrentQpc(), CurrentQpcFrequency(),
+            static_cast<std::uint32_t>(GetCurrentThreadId()));
+        outTimeStamp->mSampleTime = view.mSampleTime;
+        outTimeStamp->mHostTime = view.mHostTime;
+        outTimeStamp->mRateScalar = view.mRateScalar;
+        outTimeStamp->mFlags = static_cast<std::uint32_t>(view.mFlags);
+    }
+    return result;
+}
+
+AppleOSStatus __cdecl HookV2AudioQueueDeviceGetCurrentTime(
+    void* aq, AppleAudioTimeStamp* outTimeStamp) {
+    if (ammod::ProcessExiting()) {
+        return g_v2OriginalAudioQueueDeviceGetCurrentTime
+            ? g_v2OriginalAudioQueueDeviceGetCurrentTime(aq, outTimeStamp) : -1;
+    }
+    const auto result = g_v2OriginalAudioQueueDeviceGetCurrentTime
+        ? g_v2OriginalAudioQueueDeviceGetCurrentTime(aq, outTimeStamp) : -1;
+    if (result == 0 && aq && outTimeStamp && g_audioCoreRuntime.UiEnabled()) {
+        ammod::audio_v2::AudioQueueClockSync::AudioTimeStampView view{
+            outTimeStamp->mSampleTime, outTimeStamp->mHostTime,
+            outTimeStamp->mRateScalar, outTimeStamp->mFlags};
+        g_audioCoreRuntime.ClockSync().OnDeviceGetCurrentTime(
+            aq, view, CurrentQpc(), CurrentQpcFrequency());
+        outTimeStamp->mSampleTime = view.mSampleTime;
+        outTimeStamp->mHostTime = view.mHostTime;
+        outTimeStamp->mRateScalar = view.mRateScalar;
+        outTimeStamp->mFlags = static_cast<std::uint32_t>(view.mFlags);
+    }
+    return result;
+}
+
 const wchar_t* WasapiSinkLifecycleText(
     ammod::audio_v2::WasapiSinkLifecycleEvent event) noexcept {
     using Event = ammod::audio_v2::WasapiSinkLifecycleEvent;
@@ -3454,6 +3726,11 @@ std::uint32_t V2NativePumpPeriodMs(void* context) noexcept {
     return runtime ? runtime->NativePumpPeriodMs() : 10u;
 }
 
+const ammod::audio_v2::WasapiClockFeed* V2NativeClockFeed(void* context) noexcept {
+    auto* runtime = static_cast<ammod::audio_v2::AudioCoreRuntime*>(context);
+    return runtime ? &runtime->ClockFeed() : nullptr;
+}
+
 bool V2ShouldSuppress(void* context, void* client) noexcept {
     return static_cast<ammod::audio_v2::AudioCoreRuntime*>(context)->ShouldSuppressNative(client);
 }
@@ -3526,7 +3803,7 @@ ammod::audio_v2::NativeAudioCallbacks V2NativeCallbacks() noexcept {
     return {&g_audioCoreRuntime, &V2OnNativeInitialize, &V2OnNativeStart,
             &V2BeforeNativeStop, &V2OnNativeStop, &V2OnNativeReset, &V2ShouldSuppress,
             &V2OnNativeGetBuffer, &V2OnNativeReleaseBuffer, &V2OnNativeMethod,
-            &V2OnNativeService, &V2NativePumpPeriodMs};
+            &V2OnNativeService, &V2NativePumpPeriodMs, &V2NativeClockFeed};
 }
 
 void HookV2Device(IMMDevice* device);
@@ -3681,6 +3958,48 @@ bool InstallAudioCoreV2Hooks() {
     const bool unitUninitialize = installToolbox(
         "AudioUnitUninitialize", reinterpret_cast<void*>(&HookV2AudioUnitUninitialize),
         g_v2OriginalAudioUnitUninitialize, L"AudioUnitUninitialize [v2]");
+
+    // Optional public CoreAudioToolbox AudioQueue hooks for deterministic
+    // lifecycle/trim ledger and decoupled hardware clock projection.
+    // Failure on any export never blocks core playback hooks.
+    (void)installToolbox(
+        "AudioQueueNewOutput", reinterpret_cast<void*>(&HookV2AudioQueueNewOutput),
+        g_v2OriginalAudioQueueNewOutput, L"AudioQueueNewOutput [v2]");
+    (void)installToolbox(
+        "AudioQueueSetProperty", reinterpret_cast<void*>(&HookV2AudioQueueSetProperty),
+        g_v2OriginalAudioQueueSetProperty, L"AudioQueueSetProperty [v2]");
+    (void)installToolbox(
+        "AudioQueueGetProperty", reinterpret_cast<void*>(&HookV2AudioQueueGetProperty),
+        g_v2OriginalAudioQueueGetProperty, L"AudioQueueGetProperty [v2]");
+    (void)installToolbox(
+        "AudioQueueEnqueueBufferWithParameters",
+        reinterpret_cast<void*>(&HookV2AudioQueueEnqueueBufferWithParameters),
+        g_v2OriginalAudioQueueEnqueueWithParams, L"AudioQueueEnqueueBufferWithParameters [v2]");
+    (void)installToolbox(
+        "AudioQueuePrime", reinterpret_cast<void*>(&HookV2AudioQueuePrime),
+        g_v2OriginalAudioQueuePrime, L"AudioQueuePrime [v2]");
+    (void)installToolbox(
+        "AudioQueueStart", reinterpret_cast<void*>(&HookV2AudioQueueStart),
+        g_v2OriginalAudioQueueStart, L"AudioQueueStart [v2]");
+    (void)installToolbox(
+        "AudioQueuePause", reinterpret_cast<void*>(&HookV2AudioQueuePause),
+        g_v2OriginalAudioQueuePause, L"AudioQueuePause [v2]");
+    (void)installToolbox(
+        "AudioQueueStop", reinterpret_cast<void*>(&HookV2AudioQueueStop),
+        g_v2OriginalAudioQueueStop, L"AudioQueueStop [v2]");
+    (void)installToolbox(
+        "AudioQueueReset", reinterpret_cast<void*>(&HookV2AudioQueueReset),
+        g_v2OriginalAudioQueueReset, L"AudioQueueReset [v2]");
+    (void)installToolbox(
+        "AudioQueueDispose", reinterpret_cast<void*>(&HookV2AudioQueueDispose),
+        g_v2OriginalAudioQueueDispose, L"AudioQueueDispose [v2]");
+    (void)installToolbox(
+        "AudioQueueGetCurrentTime", reinterpret_cast<void*>(&HookV2AudioQueueGetCurrentTime),
+        g_v2OriginalAudioQueueGetCurrentTime, L"AudioQueueGetCurrentTime [v2]");
+    (void)installToolbox(
+        "AudioQueueDeviceGetCurrentTime",
+        reinterpret_cast<void*>(&HookV2AudioQueueDeviceGetCurrentTime),
+        g_v2OriginalAudioQueueDeviceGetCurrentTime, L"AudioQueueDeviceGetCurrentTime [v2]");
 
     auto* ole32 = GetModuleHandleW(L"ole32.dll");
     void* coCreateTarget = ole32

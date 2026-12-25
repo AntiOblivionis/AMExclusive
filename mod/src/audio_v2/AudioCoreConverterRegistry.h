@@ -197,6 +197,12 @@ public:
         return true;
     }
 
+    // Optional converter eligibility/priority hook used by AudioCoreRuntime to
+    // prefer converters belonging to a Started AudioQueue over orphan/idle
+    // decoders, and to disqualify converters whose AudioQueue is Stopped/Disposed.
+    // Return < 0 to disqualify, 0 neutral, > 0 higher priority.
+    using ConverterRankFn = int (*)(void* converter, void* context) noexcept;
+
     // Resolve an active-graph candidate from a format observed on another
     // thread. The AudioUnit property path supplies an observation id when it
     // can; otherwise prefer the newest supported compressed/PCM registration
@@ -205,11 +211,15 @@ public:
     bool FindCandidate(std::uint32_t sampleRate, std::uint32_t channels,
                        std::uint32_t sourceBitDepth,
                        std::uint64_t observationId,
-                       void*& converter) const noexcept {
+                       void*& converter,
+                       ConverterRankFn rankFn = nullptr,
+                       void* rankContext = nullptr) const noexcept {
         converter = nullptr;
+        int bestRank = -1;
         std::uint64_t bestObservation = 0;
-        const auto matches = [&](const Slot& slot, bool exactObservation) {
-            if (slot.key.load(std::memory_order_acquire) <= kReservedKey ||
+        const auto matches = [&](const Slot& slot, bool exactObservation, int& outRank) {
+            const auto key = slot.key.load(std::memory_order_acquire);
+            if (key <= kReservedKey ||
                 slot.rate.load(std::memory_order_relaxed) != sampleRate ||
                 slot.channels.load(std::memory_order_relaxed) != channels ||
                 slot.sourceBitDepth.load(std::memory_order_relaxed) != sourceBitDepth ||
@@ -221,16 +231,21 @@ public:
                 encoded != 0x71616163u && encoded != 0x6C70636Du) { // alac/qlac/qaac/lpcm
                 return false;
             }
+            outRank = rankFn ? rankFn(reinterpret_cast<void*>(key), rankContext) : 0;
+            if (outRank < 0) return false;
             const auto observed = slot.observationId.load(std::memory_order_relaxed);
-            return (!exactObservation || (observationId != 0 && observed == observationId)) &&
-                observed >= bestObservation;
+            if (exactObservation) {
+                return observationId != 0 && observed == observationId;
+            }
+            return outRank > bestRank || (outRank == bestRank && observed >= bestObservation);
         };
 
-        // An exact observation id is authoritative. A converter can only be
-        // returned once the key is still published after the descriptor read.
+        // An exact observation id is authoritative unless its AudioQueue was
+        // already stopped/disposed (rank < 0).
         if (observationId != 0) {
             for (const auto& slot : slots_) {
-                if (!matches(slot, true)) continue;
+                int rank = 0;
+                if (!matches(slot, true, rank)) continue;
                 const auto key = slot.key.load(std::memory_order_acquire);
                 if (key <= kReservedKey) continue;
                 converter = reinterpret_cast<void*>(key);
@@ -238,13 +253,16 @@ public:
             }
         }
 
+        bestRank = -1;
         bestObservation = 0;
         for (const auto& slot : slots_) {
-            if (!matches(slot, false)) continue;
+            int rank = 0;
+            if (!matches(slot, false, rank)) continue;
             const auto key = slot.key.load(std::memory_order_acquire);
             if (key <= kReservedKey) continue;
             const auto observed = slot.observationId.load(std::memory_order_relaxed);
-            if (observed < bestObservation) continue;
+            if (rank < bestRank || (rank == bestRank && observed < bestObservation)) continue;
+            bestRank = rank;
             bestObservation = observed;
             converter = reinterpret_cast<void*>(key);
         }
@@ -264,13 +282,18 @@ public:
                                    std::uint32_t& sourceBitDepth,
                                    bool requireUnique = false,
                                    std::uint64_t ignoredRegistrationId = 0,
-                                   std::uint64_t afterRegistrationId = 0) const noexcept {
+                                   std::uint64_t afterRegistrationId = 0,
+                                   ConverterRankFn rankFn = nullptr,
+                                   void* rankContext = nullptr) const noexcept {
         converter = nullptr;
         sourceBitDepth = 0;
         const Slot* best{};
+        int bestRank = -1;
         std::uint64_t bestObservation = 0;
+        int bestRankCount = 0;
         for (const auto& slot : slots_) {
-            if (slot.key.load(std::memory_order_acquire) <= kReservedKey ||
+            const auto key = slot.key.load(std::memory_order_acquire);
+            if (key <= kReservedKey ||
                 slot.rate.load(std::memory_order_relaxed) != sampleRate ||
                 slot.channels.load(std::memory_order_relaxed) != channels) {
                 continue;
@@ -294,12 +317,22 @@ public:
             if (depth != 0 && !IsSupportedSourceDepth(static_cast<std::uint16_t>(depth))) continue;
             const auto observed = slot.observationId.load(std::memory_order_relaxed);
             if (observationId != 0 && observed != observationId) continue;
-            if (requireUnique && best) return false;
-            if (observed < bestObservation) continue;
-            best = &slot;
-            bestObservation = observed;
+            const int rank = rankFn ? rankFn(reinterpret_cast<void*>(key), rankContext) : 0;
+            if (rank < 0) continue;
+            if (rank > bestRank) {
+                best = &slot;
+                bestRank = rank;
+                bestObservation = observed;
+                bestRankCount = 1;
+            } else if (rank == bestRank) {
+                ++bestRankCount;
+                if (observed >= bestObservation) {
+                    best = &slot;
+                    bestObservation = observed;
+                }
+            }
         }
-        if (!best) return false;
+        if (!best || (requireUnique && bestRankCount != 1)) return false;
         const auto key = best->key.load(std::memory_order_acquire);
         if (key <= kReservedKey) return false;
         converter = reinterpret_cast<void*>(key);

@@ -39,7 +39,8 @@ bool IsCandidateEncodedFormat(std::uint32_t formatId) noexcept {
 } // namespace
 
 AudioCoreRuntime::AudioCoreRuntime() noexcept
-    : coordinator_(coordinatorOwner_.Get()), tap_(coordinator_) {}
+    : coordinator_(coordinatorOwner_.Get()), tap_(coordinator_),
+      aqClockSync_(aqLedger_, clockFeed_) {}
 
 AudioCoreRuntime::~AudioCoreRuntime() {
     Stop();
@@ -87,6 +88,8 @@ bool AudioCoreRuntime::Start(const AudioCoreRuntimeCallbacks& callbacks) noexcep
     seekRebuild_ = {};
     latestSeekEpoch_ = 0;
     seekFenceReleaseTick_ = 0;
+    seekBeginAqStartSeq_ = 0;
+    clockFeed_.Clear();
     streamingProducerDrainPending_ = false;
     streamingProducerDrainConverter_ = nullptr;
     streamingEofCandidateConverter_.store(nullptr, std::memory_order_release);
@@ -212,6 +215,8 @@ void AudioCoreRuntime::SetUiEnabled(bool enabled) noexcept {
     pendingLocalRebindConverter_.store(nullptr, std::memory_order_release);
     latestSeekEpoch_ = 0;
     seekFenceReleaseTick_ = 0;
+    seekBeginAqStartSeq_ = 0;
+    clockFeed_.Clear();
     nativeInitialized_ = false;
     nativeStarted_ = false;
     nativeClient_.store(nullptr, std::memory_order_release);
@@ -444,6 +449,7 @@ void AudioCoreRuntime::OnTransportSeekBegin(std::uint64_t epoch) noexcept {
     latestSeekEpoch_ = epoch;
     seekFence_ = true;
     seekFenceReleaseTick_ = 0;
+    seekBeginAqStartSeq_ = aqLedger_.LatestStartSeq();
     seekRebuild_ = {};
     ConverterRegistrationSnapshot outgoing{};
     if (graphUnit_ && registry_.Snapshot(BoundConverter(), outgoing) && outgoing.bound &&
@@ -463,10 +469,26 @@ void AudioCoreRuntime::OnTransportSeekCommit(std::uint64_t epoch) noexcept {
     ControlScope lock(*this);
     if (epoch != latestSeekEpoch_) return;
     AdvanceEventEpochLocked();
-    // Drop any transient generation accumulated during the drag, then require
-    // a genuinely quiet control-plane window before endpoint activation. Any
-    // subsequent Apple graph/client mutation extends this deadline, and a new
-    // seek epoch cancels it entirely until that later epoch commits.
+    // If a fresh post-seek AudioQueue has ALREADY started and bound during the
+    // seek (common in Apple Music where AVCF seek rebuilds & starts the new
+    // AudioQueue before the UI release IPC arrives), preserve its already-
+    // captured trimmed audio and release the seek fence immediately instead of
+    // wiping it and waiting 500ms.
+    AudioQueueConverterInfo boundAq{};
+    const auto boundConv = boundConverter_.load(std::memory_order_acquire);
+    if (graphBound_ && boundConv &&
+        aqLedger_.QueryConverterInfo(boundConv, boundAq) &&
+        boundAq.state == AudioQueueState::Started &&
+        boundAq.startSeq > seekBeginAqStartSeq_) {
+        seekFence_ = false;
+        seekFenceReleaseTick_ = 0;
+        seekRebuild_ = {};
+        Wake();
+        return;
+    }
+    // Drop any transient pre-seek generation accumulated during the drag, then
+    // arm a bounded fallback quiet window (released immediately as soon as the
+    // post-seek AudioQueue starts via OnAudioQueueStarted).
     RetireCaptureLocked(true);
     TryBindGraphLocked();
     seekFence_ = true;
@@ -604,7 +626,9 @@ void AudioCoreRuntime::OnConverterSourcePrecision(void* converter,
         graphChannels_ == channels) {
         void* candidate = matchedConverter;
         if (!candidate && registry_.FindCandidate(sampleRate, channels, sourceBitDepth,
-                                                  graphObservationId_, candidate)) {
+                                                  graphObservationId_, candidate,
+                                                  &RankConverterForRegistry,
+                                                  const_cast<AudioCoreRuntime*>(this))) {
             graphConverter_ = candidate;
         } else if (candidate) {
             graphConverter_ = candidate;
@@ -737,6 +761,7 @@ void AudioCoreRuntime::RequestLocalSuccessorBind(void* converter) noexcept {
 
 void AudioCoreRuntime::OnConverterDisposed(void* converter) noexcept {
     if (!UiEnabled() || !converter) return;
+    aqLedger_.OnConverterDisposed(converter);
     ControlScope lock(*this);
     registry_.Retire(converter);
     if (boundConverter_.load(std::memory_order_acquire) == converter &&
@@ -834,20 +859,30 @@ bool AudioCoreRuntime::StagePendingPcm(const ConverterRegistrationSnapshot& snap
         snapshot.registration.outputFormat.channels != format.channelsPerFrame) return false;
     ApplePcmOutputView output{};
     if (!ParseApplePcmOutput(format, list, packets, output)) return false;
-    const auto firstFrame = capture->nextFrame;
-    const bool pushed = output.layout == ApplePcmLayout::InterleavedFloat32
-        ? capture->queue.TryPush(capture->format, 1, capture->sequence, firstFrame,
-                                 output.interleaved, output.frames, firstFrame == 0, false)
-        : capture->queue.TryPushPlanar(capture->format, 1, capture->sequence, firstFrame,
-                                       output.left, output.right, output.frames, firstFrame == 0, false);
-    if (!pushed) {
-        capture->failed.store(true, std::memory_order_release);
-        return false;
-    }
-    capture->nextFrame += output.frames;
-    if (callbacks_.deepDiagnostics) {
-        acceptedCalls_.fetch_add(1, std::memory_order_relaxed);
-        acceptedFrames_.fetch_add(output.frames, std::memory_order_relaxed);
+    AudioQueueLedger::Slice slices[4]{};
+    const auto sliceCount = aqLedger_.ConsumeTrimmedSlices(
+        snapshot.registration.converter, output.frames, slices);
+    if (sliceCount == 0) return true;
+    for (std::size_t s = 0; s < sliceCount; ++s) {
+        const auto off = slices[s].offset;
+        const auto cnt = slices[s].frames;
+        const auto firstFrame = capture->nextFrame;
+        const bool pushed = output.layout == ApplePcmLayout::InterleavedFloat32
+            ? capture->queue.TryPush(capture->format, 1, capture->sequence, firstFrame,
+                                     output.interleaved + static_cast<std::size_t>(off) * kSupportedChannels,
+                                     cnt, firstFrame == 0, false)
+            : capture->queue.TryPushPlanar(capture->format, 1, capture->sequence, firstFrame,
+                                           output.left + off, output.right + off,
+                                           cnt, firstFrame == 0, false);
+        if (!pushed) {
+            capture->failed.store(true, std::memory_order_release);
+            return false;
+        }
+        capture->nextFrame += cnt;
+        if (callbacks_.deepDiagnostics) {
+            acceptedCalls_.fetch_add(1, std::memory_order_relaxed);
+            acceptedFrames_.fetch_add(cnt, std::memory_order_relaxed);
+        }
     }
     return true;
 }
@@ -895,7 +930,10 @@ void AudioCoreRuntime::OnAudioUnitInitialized(void* unit, void* candidateConvert
             // source can supply precision for this cross-thread AudioUnit.
             const auto hintedDepth = sourceBitDepth;
             if (!registry_.FindCandidateAnyPrecision(sampleRate, channels, observationId,
-                                                       candidateConverter, sourceBitDepth)) {
+                                                       candidateConverter, sourceBitDepth,
+                                                       false, 0, 0,
+                                                       &RankConverterForRegistry,
+                                                       const_cast<AudioCoreRuntime*>(this))) {
                 // After a sealed streaming EOF and Uninitialize of the same child,
                 // the old source can still be draining at a different source depth.
                 // Exclude only that bound registration from the usual uniqueness check.
@@ -917,7 +955,8 @@ void AudioCoreRuntime::OnAudioUnitInitialized(void* unit, void* candidateConvert
                 void* liveConverter{};
                 std::uint32_t liveBits{};
                 const bool uniqueLive = registry_.FindCandidateAnyPrecision(
-                    sampleRate, channels, 0, liveConverter, liveBits, true, ignoredRegistrationId);
+                    sampleRate, channels, 0, liveConverter, liveBits, true, ignoredRegistrationId,
+                    0, &RankConverterForRegistry, const_cast<AudioCoreRuntime*>(this));
                 // A seek can leave transient decoders registered after the child
                 // is torn down. Retry the uniqueness check only for the same child
                 // with a fresh cookie and decoder registration after its teardown.
@@ -926,7 +965,9 @@ void AudioCoreRuntime::OnAudioUnitInitialized(void* unit, void* candidateConvert
                     seekRebuild_.sampleRate == sampleRate && seekRebuild_.lastRegistration != 0 &&
                     observationId > seekRebuild_.lastObservation &&
                     registry_.FindCandidateAnyPrecision(sampleRate, channels, 0, liveConverter,
-                                                        liveBits, true, 0, seekRebuild_.lastRegistration);
+                                                        liveBits, true, 0, seekRebuild_.lastRegistration,
+                                                        &RankConverterForRegistry,
+                                                        const_cast<AudioCoreRuntime*>(this));
                 ConverterRegistrationSnapshot live{};
                 if ((uniqueLive || uniqueAfterSeek) && liveBits != 0 &&
                     ((ignoredRegistrationId == 0 && !uniqueAfterSeek) || liveBits == hintedDepth) &&
@@ -941,11 +982,22 @@ void AudioCoreRuntime::OnAudioUnitInitialized(void* unit, void* candidateConvert
             }
         } else if (sourceBitDepth != 0) {
             registry_.FindCandidate(sampleRate, channels, sourceBitDepth, observationId,
-                                    candidateConverter);
+                                    candidateConverter, &RankConverterForRegistry,
+                                    const_cast<AudioCoreRuntime*>(this));
         } else {
             registry_.FindCandidateAnyPrecision(sampleRate, channels, observationId,
-                                                 candidateConverter, sourceBitDepth);
+                                                 candidateConverter, sourceBitDepth,
+                                                 false, 0, 0,
+                                                 &RankConverterForRegistry,
+                                                 const_cast<AudioCoreRuntime*>(this));
         }
+    }
+    // Reject stale/transient rebinds from an older or already-paused/stopped
+    // AudioQueue when a newer live AudioQueue is already bound (prevents the
+    // transient old-decoder rebind during seek from wiping newly prepared PCM).
+    if (graphBound_ && candidateConverter &&
+        aqLedger_.IsStaleRebindAttempt(BoundConverter(), candidateConverter)) {
+        return;
     }
     // Apple initializes the hardware-output parent AudioUnit after the child
     // graph unit that owns the P0 converter (the inverse order of the parent
@@ -1001,12 +1053,12 @@ void AudioCoreRuntime::OnAudioUnitStarted(void* unit) noexcept {
     if (graphUnit_ == unit) {
         graphStarted_ = true;
         TryBindGraphLocked();
-    } else if ((graphBound_ || pendingGraphBind_.converter) && graphUnit_ && unit) {
+    } else if (graphUnit_ && unit) {
         // Apple starts the hardware-output parent AudioUnit (for example
         // auou/7820) after initializing the child graph AudioUnit that owns
-        // the P0 converter (7823). The child identity is already fixed by
-        // the stream-format commit and bound converter, so this first parent
-        // start is the graph-start edge for activation purposes.
+        // the P0 converter (7823). Always record this graph-start edge while
+        // the child graphUnit_ is live, even if converter binding is deferred
+        // by milliseconds until AudioQueueStart resolves an orphan ambiguity.
         graphStarted_ = true;
         graphOutputUnit_ = unit;
     }
@@ -1399,29 +1451,48 @@ bool AudioCoreRuntime::OnPcmOutput(void* converter, const ApplePcmFormatView& fo
             }
             ApplePcmOutputView output{};
             if (ParseApplePcmOutput(format, list, producedPackets, output)) {
-                std::uint64_t firstFrame{};
-                bool discontinuity{};
-                if (registry_.ClaimFrames(converter, output.frames, firstFrame, discontinuity)) {
-                    if (output.layout == ApplePcmLayout::InterleavedFloat32) {
-                        accepted = tap_.OnInterleaved(converter, firstFrame,
-                                                      output.interleaved, output.frames,
-                                                      discontinuity, false);
-                    } else if (output.layout == ApplePcmLayout::PlanarFloat32) {
-                        accepted = tap_.OnPlanar(converter, firstFrame, output.left,
-                                                 output.right, output.frames,
-                                                 discontinuity, false);
-                    }
-                    if (accepted) {
+                AudioQueueLedger::Slice slices[4]{};
+                const auto sliceCount = aqLedger_.ConsumeTrimmedSlices(
+                    converter, output.frames, slices);
+                if (sliceCount == 0) {
+                    // Entire decoded packet was leading seek/priming trim; cleanly dropped.
+                    accepted = true;
+                } else {
+                    bool allOk = true;
+                    for (std::size_t s = 0; s < sliceCount; ++s) {
+                        const auto off = slices[s].offset;
+                        const auto cnt = slices[s].frames;
+                        std::uint64_t firstFrame{};
+                        bool discontinuity{};
+                        if (!registry_.ClaimFrames(converter, cnt, firstFrame, discontinuity)) {
+                            RecordPcmReject(AudioCorePcmRejectReason::ClaimFrames);
+                            allOk = false;
+                            break;
+                        }
+                        bool pushed = false;
+                        if (output.layout == ApplePcmLayout::InterleavedFloat32) {
+                            pushed = tap_.OnInterleaved(
+                                converter, firstFrame,
+                                output.interleaved + static_cast<std::size_t>(off) * kSupportedChannels,
+                                cnt, discontinuity, false);
+                        } else if (output.layout == ApplePcmLayout::PlanarFloat32) {
+                            pushed = tap_.OnPlanar(
+                                converter, firstFrame,
+                                output.left + off, output.right + off,
+                                cnt, discontinuity, false);
+                        }
+                        if (!pushed) {
+                            RecordPcmReject(AudioCorePcmRejectReason::Tap);
+                            allOk = false;
+                            break;
+                        }
                         if (callbacks_.deepDiagnostics) {
                             acceptedCalls_.fetch_add(1, std::memory_order_relaxed);
-                            acceptedFrames_.fetch_add(output.frames, std::memory_order_relaxed);
+                            acceptedFrames_.fetch_add(cnt, std::memory_order_relaxed);
                         }
-                        Wake();
-                    } else {
-                        RecordPcmReject(AudioCorePcmRejectReason::Tap);
                     }
-                } else {
-                    RecordPcmReject(AudioCorePcmRejectReason::ClaimFrames);
+                    accepted = allOk;
+                    if (accepted) Wake();
                 }
             } else {
                 RecordPcmReject(AudioCorePcmRejectReason::Parse);
@@ -1457,10 +1528,15 @@ bool AudioCoreRuntime::ResolveCandidate(std::uint32_t sampleRate,
                                         void*& converter) const noexcept {
     if (sourceBitDepth != 0) {
         return registry_.FindCandidate(sampleRate, channels, sourceBitDepth,
-                                       observationId, converter);
+                                       observationId, converter,
+                                       &RankConverterForRegistry,
+                                       const_cast<AudioCoreRuntime*>(this));
     }
     return registry_.FindCandidateAnyPrecision(sampleRate, channels, observationId,
-                                               converter, sourceBitDepth);
+                                               converter, sourceBitDepth,
+                                               false, 0, 0,
+                                               &RankConverterForRegistry,
+                                               const_cast<AudioCoreRuntime*>(this));
 }
 
 bool AudioCoreRuntime::ShouldSuppressNative(void* client) const noexcept {
@@ -1750,7 +1826,9 @@ void AudioCoreRuntime::TryBindGraphLocked() noexcept {
         graphChannels_ != 2) return;
     if (!graphConverter_ && graphSourceBits_ != 0) {
         registry_.FindCandidate(graphRate_, graphChannels_, graphSourceBits_,
-                                graphObservationId_, graphConverter_);
+                                graphObservationId_, graphConverter_,
+                                &RankConverterForRegistry,
+                                const_cast<AudioCoreRuntime*>(this));
     }
     if (!graphConverter_) return;
 
@@ -1842,6 +1920,8 @@ void AudioCoreRuntime::TryBindGraphLocked() noexcept {
     config.sink.alignmentRetries = 3;
     config.sink.lifecycleContext = callbacks_.context;
     config.sink.onLifecycle = callbacks_.onSinkLifecycle;
+    config.sink.clockFeed = &clockFeed_;
+    config.sink.mediaGeneration = generation;
     config.queueCapacity = kProductionQueueCapacity;
     config.mediaGeneration = generation;
     // Local int32 has already passed through Apple's float32 P0 output. In
@@ -1865,6 +1945,7 @@ void AudioCoreRuntime::TryBindGraphLocked() noexcept {
     }
     boundConverter_.store(graphConverter_, std::memory_order_release);
     boundMediaGeneration_.store(generation, std::memory_order_release);
+    aqLedger_.SetConverterMediaGeneration(graphConverter_, generation);
     graphBound_ = true;
     if (!PromotePendingPcmLocked(graphConverter_)) {
         const HRESULT error = E_OUTOFMEMORY;
@@ -1888,6 +1969,9 @@ void AudioCoreRuntime::TryBindGraphLocked() noexcept {
 
 void AudioCoreRuntime::ExtendSeekQuietPeriodLocked() noexcept {
     if (!seekFence_ || seekFenceReleaseTick_ == 0) return;
+    // Once a post-seek AudioQueue has started, never keep extending a 500ms
+    // blind silence window on subsequent AudioUnit/WASAPI handoff notifications.
+    if (aqLedger_.LatestStartSeq() > seekBeginAqStartSeq_) return;
     seekFenceReleaseTick_ = GetTickCount64() + 500;
 }
 
@@ -1907,11 +1991,14 @@ void AudioCoreRuntime::TryResumePausedSinkLocked(bool requireFreshProducer) noex
     }
     if (requireFreshProducer) {
         // Apple's graph can stay Started while the paused media producer is
-        // idle. Cached PCM alone must not start the device before that source
-        // actually resumes. The tap counter advances only for the bound source;
-        // it needs no new callback work or timing estimate. Local eager PCM
-        // may have no later callback and does not use this compressed-P0 fence.
-        resumeProducerPending_ = IsP0Converter(boundConverter_.load(std::memory_order_acquire));
+        // idle. When Apple has already called AudioQueueStart on the bound
+        // converter after the pause, we have authoritative proof the stream
+        // resumed and can resume the open WASAPI sink immediately instead of
+        // waiting ~480ms for the next decoder refill chunk.
+        const auto boundConv = boundConverter_.load(std::memory_order_acquire);
+        const bool aqAlreadyResumed =
+            boundConv && aqLedger_.IsConverterQueueStarted(boundConv);
+        resumeProducerPending_ = !aqAlreadyResumed && IsP0Converter(boundConv);
         resumeProducerFrames_ = tap_.Stats().acceptedFrames;
     }
     const bool terminal = endOfStreamDrainPending_ || coordinator_.EndOfStreamSubmitted();
@@ -2210,22 +2297,161 @@ bool AudioCoreRuntime::BuildFormat(const ConverterRegistrationSnapshot& snapshot
 }
 
 std::uint32_t AudioCoreRuntime::NativePumpPeriodMs() const noexcept {
-    constexpr std::uint32_t kNominalMs = 10;
-    constexpr std::uint32_t kCatchUpMs = 9;
-    constexpr std::uint32_t kBackOffMs = 11;
+    // Never brake on high buffer watermarks (which distorted Apple's clock in
+    // stock 1.92). Only signal gentle low-water rescue (< 450 ms) so rapid
+    // pause/play stress tests refill cleanly instead of hitting sourceWaits.
+    const auto rate = nativePumpSampleRate_.load(std::memory_order_acquire);
+    const auto buffered = nativePumpBufferedFrames_.load(std::memory_order_acquire);
+    if (rate >= 8000u && rate <= 768000u) {
+        const auto lowWaterFrames = (static_cast<std::uint64_t>(rate) * 450u) / 1000u;
+        if (buffered < lowWaterFrames &&
+            streamingEofCandidateConverter_.load(std::memory_order_acquire) == nullptr) {
+            return 9u;
+        }
+    }
+    return 10u;
+}
 
-    const auto sampleRate = nativePumpSampleRate_.load(std::memory_order_acquire);
-    const auto bufferedFrames = nativePumpBufferedFrames_.load(std::memory_order_acquire);
-    if (!UiEnabled() || sampleRate < 8000 || sampleRate > 768000) return kNominalMs;
+int AudioCoreRuntime::RankConverterForRegistry(void* converter, void* context) noexcept {
+    if (!converter || !context) return 0;
+    const auto* self = static_cast<const AudioCoreRuntime*>(context);
+    AudioQueueConverterInfo info{};
+    if (!self->aqLedger_.QueryConverterInfo(converter, info)) {
+        return 0; // Non-AudioQueue (e.g. local PCM) remains neutral.
+    }
+    switch (info.state) {
+    case AudioQueueState::Starting:
+    case AudioQueueState::Started:
+        return 2; // Authoritative active/starting playback queue.
+    case AudioQueueState::Primed:
+    case AudioQueueState::Created:
+        return 1; // Freshly prepared queue; loses to an already Started queue.
+    case AudioQueueState::Paused:
+        return 0; // Paused queue loses to Started/Primed.
+    case AudioQueueState::Stopped:
+    case AudioQueueState::Disposed:
+        return -1; // Disqualified; never hijack or rebind.
+    case AudioQueueState::Unknown:
+    default:
+        return 0;
+    }
+}
 
-    // Keep a modest load-jitter reservoir without returning to the old 1+ s
-    // pause-latency buffer. 300-500 ms gives the producer substantially more
-    // scheduling headroom while the 9/10/11 ms loop still corrects clock drift.
-    const std::uint64_t lowWaterFrames = NativePumpLowWaterFrames(sampleRate);
-    const std::uint64_t highWaterFrames = sampleRate / 2u;
-    if (bufferedFrames < lowWaterFrames) return kCatchUpMs;
-    if (bufferedFrames > highWaterFrames) return kBackOffMs;
-    return kNominalMs;
+void AudioCoreRuntime::OnAudioQueueCreated(void* aq, double sampleRate,
+                                           std::uint32_t formatId,
+                                           std::uint32_t framesPerPacket) noexcept {
+    (void)aqLedger_.OnQueueCreated(aq, sampleRate, formatId, framesPerPacket);
+    aqClockSync_.OnQueueCreated(aq);
+}
+
+void AudioCoreRuntime::OnAudioQueueEnqueue(void* aq, std::uint32_t numPackets,
+                                           std::uint64_t variableTotalFrames,
+                                           std::uint32_t trimStart,
+                                           std::uint32_t trimEnd) noexcept {
+    aqLedger_.OnQueueEnqueue(aq, numPackets, variableTotalFrames, trimStart, trimEnd);
+}
+
+void AudioCoreRuntime::OnAudioQueuePrimed(void* aq) noexcept {
+    aqLedger_.OnQueuePrimed(aq);
+}
+
+void AudioCoreRuntime::OnAudioQueueStarting(void* aq, std::int64_t nowQpc) noexcept {
+    aqLedger_.OnQueueStarting(aq);
+    aqClockSync_.OnQueueStarted(aq, nowQpc);
+}
+
+void AudioCoreRuntime::OnAudioQueueStartFailed(void* aq) noexcept {
+    aqLedger_.OnQueueStartFailed(aq);
+}
+
+void AudioCoreRuntime::OnAudioQueueStarted(void* aq, std::int64_t nowQpc) noexcept {
+    void* converter = nullptr;
+    const auto startSeq = aqLedger_.OnQueueStarted(aq, nowQpc, converter);
+    aqClockSync_.OnQueueStarted(aq, nowQpc);
+    if (!UiEnabled() || startSeq == 0) return;
+
+    ControlScope lock(*this);
+    // Release a committed seek fence immediately once the post-seek AudioQueue
+    // starts instead of holding 500ms of dead silence.
+    if (seekFence_ && seekFenceReleaseTick_ != 0 && startSeq > seekBeginAqStartSeq_) {
+        seekFence_ = false;
+        seekFenceReleaseTick_ = 0;
+        seekRebuild_ = {};
+    }
+
+    // Orphan-decoder immunity (lyrics click / temporary decoder): if the newly
+    // Started AudioQueue owns a registered converter while the runtime is
+    // either unbound or currently holding a non-Started/orphan converter,
+    // promote the authoritative Started converter cleanly.
+    if (converter && graphUnit_ && !endOfStreamDrainPending_ &&
+        !streamingProducerDrainPending_) {
+        ConverterRegistrationSnapshot snap{};
+        if (registry_.Snapshot(converter, snap) && snap.registration.sourceBitDepth != 0) {
+            const auto currentBound = boundConverter_.load(std::memory_order_acquire);
+            const bool boundIsStarted =
+                graphBound_ && currentBound && aqLedger_.IsConverterQueueStarted(currentBound);
+            if (graphBound_ && currentBound == converter) {
+                // Ensure AQ -> mediaGeneration is linked even if converter bound
+                // before converter <-> AQ association arrived.
+                aqLedger_.SetConverterMediaGeneration(
+                    converter, boundMediaGeneration_.load(std::memory_order_acquire));
+                // Apple itself just called AudioQueueStart on the bound converter:
+                // resume the paused WASAPI sink immediately at t=0ms instead of
+                // waiting ~35ms for UI->Broker IPC or ~480ms for decoder refill.
+                if (!seekFence_ &&
+                    coordinator_.Phase() == AudioCoreGatePhase::Active &&
+                    coordinator_.SinkState() == WasapiSinkState::Open) {
+                    userPauseIntent_ = false;
+                    resumeProducerPending_ = false;
+                    TryResumePausedSinkLocked(false);
+                }
+            } else if (!graphBound_ || (currentBound != converter && !boundIsStarted)) {
+                graphConverter_ = converter;
+                graphRate_ = snap.registration.outputFormat.sampleRate;
+                graphChannels_ = snap.registration.outputFormat.channels;
+                graphSourceBits_ = snap.registration.sourceBitDepth;
+                graphObservationId_ = snap.registration.observationId;
+                TryBindGraphLocked();
+                TryActivateLocked();
+            }
+        }
+    }
+    Wake();
+}
+
+void AudioCoreRuntime::OnAudioQueuePaused(void* aq, std::int64_t nowQpc,
+                                          std::int64_t qpcFreq) noexcept {
+    void* converter = nullptr;
+    aqLedger_.OnQueuePaused(aq, converter);
+    if (UiEnabled() && converter) {
+        ControlScope lock(*this);
+        // Pause the WASAPI sink immediately at t=0ms when Apple pauses the bound
+        // AudioQueue instead of draining ~35ms waiting for UI->Broker IPC.
+        if (graphBound_ &&
+            boundConverter_.load(std::memory_order_acquire) == converter &&
+            coordinator_.Phase() == AudioCoreGatePhase::Active &&
+            coordinator_.SinkState() == WasapiSinkState::Running) {
+            resumePrebufferPending_ = false;
+            resumeProducerPending_ = false;
+            coordinator_.PauseEndpoint();
+        }
+    }
+    aqClockSync_.OnQueuePaused(aq, nowQpc, qpcFreq);
+}
+
+void AudioCoreRuntime::OnAudioQueueStopped(void* aq) noexcept {
+    void* converter = nullptr;
+    aqLedger_.OnQueueStopped(aq, converter);
+}
+
+void AudioCoreRuntime::OnAudioQueueReset(void* aq) noexcept {
+    aqLedger_.OnQueueReset(aq);
+}
+
+void AudioCoreRuntime::OnAudioQueueDisposed(void* aq) noexcept {
+    void* converter = nullptr;
+    aqLedger_.OnQueueDisposed(aq, converter);
+    aqClockSync_.OnQueueDisposed(aq);
 }
 
 std::uint32_t AudioCoreRuntime::PeriodFrames(std::uint32_t sampleRate) const noexcept {

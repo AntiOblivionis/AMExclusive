@@ -3,6 +3,8 @@
 #include "ApplePcmOutput.h"
 #include "ApplePcmTap.h"
 #include "AudioCoreConverterRegistry.h"
+#include "AudioQueueTimeline.h"
+#include "WasapiClockSnapshot.h"
 #include "WasapiExclusiveSink.h"
 #include "../ProcessLifetime.h"
 #include "../AudioFormatPolicy.h"
@@ -199,6 +201,28 @@ public:
     void OnAudioUnitStopped(void* unit) noexcept;
     void OnAudioUnitUninitialized(void* unit, std::uint64_t lastObservation = 0) noexcept;
 
+    // Public CoreAudioToolbox AudioQueue lifecycle & decoupled clock sync hooks.
+    void OnAudioQueueCreated(void* aq, double sampleRate, std::uint32_t formatId,
+                             std::uint32_t framesPerPacket) noexcept;
+    void OnAudioQueueEnqueue(void* aq, std::uint32_t numPackets,
+                             std::uint64_t variableTotalFrames,
+                             std::uint32_t trimStart, std::uint32_t trimEnd) noexcept;
+    void OnAudioQueuePrimed(void* aq) noexcept;
+    void OnAudioQueueStarting(void* aq, std::int64_t nowQpc) noexcept;
+    void OnAudioQueueStartFailed(void* aq) noexcept;
+    void OnAudioQueueStarted(void* aq, std::int64_t nowQpc) noexcept;
+    void OnAudioQueuePaused(void* aq, std::int64_t nowQpc, std::int64_t qpcFreq) noexcept;
+    void OnAudioQueueStopped(void* aq) noexcept;
+    void OnAudioQueueReset(void* aq) noexcept;
+    void OnAudioQueueDisposed(void* aq) noexcept;
+    void BindConverterToCurrentAq(void* converter) noexcept {
+        aqLedger_.BindConverterToCurrentAq(converter);
+    }
+    AudioQueueLedger& QueueLedger() noexcept { return aqLedger_; }
+    const AudioQueueLedger& QueueLedger() const noexcept { return aqLedger_; }
+    AudioQueueClockSync& ClockSync() noexcept { return aqClockSync_; }
+    const WasapiClockFeed& ClockFeed() const noexcept { return clockFeed_; }
+
     void OnNativeClientInitialized(void* client, const wchar_t* endpoint,
                                    AUDCLNT_SHAREMODE shareMode, DWORD flags,
                                    const WAVEFORMATEX* format, HRESULT result) noexcept;
@@ -325,6 +349,7 @@ private:
     bool BuildFormat(const ConverterRegistrationSnapshot& snapshot,
                      PcmFormat& output) const noexcept;
     std::uint32_t PeriodFrames(std::uint32_t sampleRate) const noexcept;
+    static int RankConverterForRegistry(void* converter, void* context) noexcept;
 
     AudioCoreRuntimeCallbacks callbacks_{};
     std::atomic<bool> running_{};
@@ -390,6 +415,7 @@ private:
     bool seekFence_{};
     std::uint64_t latestSeekEpoch_{};
     ULONGLONG seekFenceReleaseTick_{};
+    std::uint64_t seekBeginAqStartSeq_{};
     struct SeekRebuild final {
         void* unit{};
         std::uint32_t sampleRate{};
@@ -471,6 +497,9 @@ private:
     std::atomic<std::uint32_t> lastProducedPackets_{};
     std::atomic<std::uint32_t> nativePumpSampleRate_{};
     std::atomic<std::uint64_t> nativePumpBufferedFrames_{};
+    WasapiClockFeed clockFeed_{};
+    AudioQueueLedger aqLedger_{};
+    AudioQueueClockSync aqClockSync_;
 };
 
 } // namespace ammod::audio_v2

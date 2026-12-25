@@ -48,6 +48,7 @@ HRESULT WasapiExclusiveSink::Open(const WasapiSinkConfig& config) noexcept {
     submittedFrames_.store(0, std::memory_order_release);
     submittedBuffers_.store(0, std::memory_order_release);
     controlledSilenceFrames_.store(0, std::memory_order_release);
+    leadingSilenceFrames_.store(0, std::memory_order_release);
     sourceWaits_.store(0, std::memory_order_release);
     underruns_.store(0, std::memory_order_release);
     getBufferFailures_.store(0, std::memory_order_release);
@@ -59,6 +60,12 @@ HRESULT WasapiExclusiveSink::Open(const WasapiSinkConfig& config) noexcept {
     resumeBlocked_.store(false, std::memory_order_release);
     endOfStreamSubmitted_.store(false, std::memory_order_release);
     endOfStreamComplete_.store(false, std::memory_order_release);
+    if (qpcFrequency_ == 0) {
+        LARGE_INTEGER qf{};
+        QueryPerformanceFrequency(&qf);
+        qpcFrequency_ = qf.QuadPart;
+    }
+    PublishClockSnapshot(false, false, true);
     const auto candidateCount = config_.formatCandidateCount == 0
         ? 1u : config_.formatCandidateCount;
     if (candidateCount > kMaxFormatCandidates) {
@@ -260,6 +267,8 @@ HRESULT WasapiExclusiveSink::InitializeClient() noexcept {
     const auto latencyFrames = static_cast<std::uint64_t>(latency / kReferenceTimePerSecond) * rate +
         (static_cast<std::uint64_t>(latency % kReferenceTimePerSecond) * rate +
          kReferenceTimePerSecond - 1) / kReferenceTimePerSecond;
+    streamLatencyFrames_ = static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(latencyFrames, std::numeric_limits<std::uint32_t>::max()));
     const auto frames = std::uint64_t{2} * bufferFrames_ + latencyFrames;
     const auto limit = std::numeric_limits<std::uint64_t>::max();
     if (frequency % rate != 0 && frames > (limit - rate + 1) / (frequency % rate))
@@ -512,6 +521,7 @@ HRESULT WasapiExclusiveSink::RenderOneBuffer() noexcept {
     submittedBuffers_.fetch_add(1, std::memory_order_relaxed);
     if (silencePrime) {
         controlledSilenceFrames_.fetch_add(bufferFrames_, std::memory_order_relaxed);
+        leadingSilenceFrames_.fetch_add(bufferFrames_, std::memory_order_relaxed);
         silencePrimePending_ = false;
     }
     clockSubmittedFrames_ = committedFrames;
@@ -598,15 +608,45 @@ HRESULT WasapiExclusiveSink::ReadClockPosition(std::uint64_t& position) noexcept
         position = previousPosition;
     }
     clockPosition_.store(position, std::memory_order_relaxed);
+    LARGE_INTEGER posQpc{};
+    QueryPerformanceCounter(&posQpc);
+    clockPositionQpc_ = posQpc.QuadPart;
     clockPositionValid_ = true;
+    PublishClockSnapshot(true, false, false);
     return S_OK;
 }
 
 void WasapiExclusiveSink::NoteClientStarted() noexcept {
+    LARGE_INTEGER startQpc{};
+    QueryPerformanceCounter(&startQpc);
+    clockStartQpc_ = startQpc.QuadPart;
     clockStartGeneration_.fetch_add(1, std::memory_order_release);
     clientStarts_.fetch_add(1, std::memory_order_relaxed);
     if (submittedFrames_.load(std::memory_order_acquire) == 0)
         startsBeforeFirstBuffer_.fetch_add(1, std::memory_order_relaxed);
+    PublishClockSnapshot(true, false, false);
+}
+
+void WasapiExclusiveSink::PublishClockSnapshot(bool running, bool paused, bool opening) noexcept {
+    if (!config_.clockFeed) return;
+    WasapiClockSnapshot snap{};
+    snap.mediaGeneration = config_.mediaGeneration;
+    snap.sampleRate = config_.format.sampleRate;
+    snap.bufferFrames = bufferFrames_;
+    snap.streamLatencyFrames = streamLatencyFrames_;
+    snap.clockFrequency = clockFrequency_.load(std::memory_order_relaxed);
+    snap.positionTicks = clockPosition_.load(std::memory_order_relaxed);
+    snap.clockGapTicks = clockGapTicks_;
+    snap.silencePrimeFrames = leadingSilenceFrames_.load(std::memory_order_relaxed);
+    snap.submittedFrames = submittedFrames_.load(std::memory_order_relaxed);
+    snap.positionQpc = clockPositionQpc_;
+    snap.startQpc = clockStartQpc_;
+    snap.qpcFrequency = qpcFrequency_;
+    snap.running = running;
+    snap.paused = paused;
+    snap.positionValid = clockPositionValid_;
+    snap.opening = opening;
+    config_.clockFeed->Publish(snap);
 }
 
 bool WasapiExclusiveSink::FramesToClockTicks(std::uint64_t frames,
@@ -628,8 +668,11 @@ bool WasapiExclusiveSink::FramesToClockTicks(std::uint64_t frames,
 
 void WasapiExclusiveSink::ResetClockTimeline() noexcept {
     silencePrimePending_ = config_.primeWithSilence;
+    leadingSilenceFrames_.store(0, std::memory_order_release);
     clockSubmittedFrames_ = 0;
     clockGapTicks_ = 0;
+    clockStartQpc_ = 0;
+    clockPositionQpc_ = 0;
     clockPositionValid_ = false;
     clockStartGeneration_.store(0, std::memory_order_release);
     clockSeenStartGeneration_ = 0;
@@ -854,8 +897,10 @@ void WasapiExclusiveSink::StopInternal(bool preserveBuffer) noexcept {
     pausedWithBuffer_ = preserveBuffer && !faulted && SUCCEEDED(lifecycleResult);
     if (clock_ && (faulted || FAILED(lifecycleResult))) {
         state_.store(WasapiSinkState::Faulted, std::memory_order_release);
+        PublishClockSnapshot(false, false, false);
     } else if (!faulted) {
         state_.store(WasapiSinkState::Open, std::memory_order_release);
+        PublishClockSnapshot(false, pausedWithBuffer_, false);
     }
     NotifyLifecycle(WasapiSinkLifecycleEvent::StopExit, lifecycleResult);
 }
@@ -869,6 +914,7 @@ void WasapiExclusiveSink::Close() noexcept {
     NotifyLifecycle(WasapiSinkLifecycleEvent::CloseEnter, S_OK);
     Stop();
     ReleaseInterfaces();
+    PublishClockSnapshot(false, false, false);
     source_ = nullptr;
     state_.store(WasapiSinkState::Closed, std::memory_order_release);
     ReleaseComInitialization();
