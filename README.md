@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="assets/ame-logo.svg" alt="AME." width="480">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/ame-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/ame-logo.svg">
+    <img src="assets/ame-logo.svg" alt="AME." width="480">
+  </picture>
 </p>
 
 # AMExclusive
