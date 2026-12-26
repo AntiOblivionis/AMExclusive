@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(AMExclusive VERSION 1.92.0 LANGUAGES CXX RC)
+project(AMExclusive VERSION 1.92.0 LANGUAGES C CXX RC)
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "AMExclusive supports Windows x64 only")
@@ -84,7 +84,7 @@ target_compile_definitions(am_exclusive_hook PRIVATE UNICODE _UNICODE WIN32_LEAN
 target_link_libraries(am_exclusive_hook PRIVATE minhook ole32 uuid advapi32 avrt)
 set_target_properties(am_exclusive_hook PROPERTIES OUTPUT_NAME "am-exclusive-hook")
 
-add_library(am_exclusive_ui SHARED src/UiAdapter.cpp src/IpcTransport.cpp)
+add_library(am_exclusive_ui SHARED src/UiAdapter.cpp src/IpcTransport.cpp src/WinRtMetadataResolver.c)
 add_dependencies(am_exclusive_ui generate_winui_projection)
 target_include_directories(am_exclusive_ui PRIVATE src "${WINRT_GENERATED_DIR}")
 target_compile_definitions(am_exclusive_ui PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -107,7 +107,9 @@ add_custom_command(TARGET am_exclusive_broker POST_BUILD
 
 if(MSVC)
   target_compile_options(am_exclusive_hook PRIVATE /W4 /permissive- /EHsc /guard:cf /wd4324)
-  target_compile_options(am_exclusive_ui PRIVATE /W4 /permissive- /EHsc /guard:cf /utf-8)
+  target_compile_options(am_exclusive_ui PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:/W4 /permissive- /EHsc /guard:cf /utf-8>
+    $<$<COMPILE_LANGUAGE:C>:/W4 /guard:cf /utf-8>)
   target_compile_options(am_exclusive_media_control PRIVATE /W4 /permissive- /EHsc /guard:cf)
   target_compile_options(am_exclusive_broker PRIVATE /W4 /permissive- /EHsc /guard:cf /utf-8)
   target_link_options(am_exclusive_hook PRIVATE /guard:cf)

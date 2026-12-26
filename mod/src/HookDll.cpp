@@ -14,7 +14,6 @@
 #include "IpcProtocol.h"
 #include "IpcTransport.h"
 #include "AudioFormatPolicy.h"
-#include "ApplePrivateOffsets.h"
 #include "LosslessQualityLock.h"
 #include "LosslessQualityPolicy.h"
 #include "UiPlaybackState.h"
@@ -291,6 +290,8 @@ struct LocalPcmQueue {
     std::size_t hardMaximumBytes{512ULL * 1024ULL * 1024ULL};
     bool active{};
     bool abandoned{};
+    bool pendingReset{};
+    std::uint64_t resetEpoch{};
     std::uint64_t writeEpoch{};
     std::uint64_t capturedFrames{};
     std::uint64_t consumedFrames{};
@@ -373,21 +374,79 @@ struct LocalPcmQueue {
         return copiedBytes == requestedBytes;
     }
 
-    void FlushForSeek() {
+    enum class InputResetAction {
+        None,
+        DiscardStaleRace,
+        CommitSeekAndAccept,
+    };
+
+    bool IsActive() {
         std::lock_guard lock(mutex);
-        ++writeEpoch;
-        readOffset = 0;
-        writeOffset = 0;
-        sizeBytes = 0;
-        active = true;
-        abandoned = false;
-        spaceAvailable.notify_all();
+        return active;
     }
+
+    bool HasPendingReset() {
+        std::lock_guard lock(mutex);
+        return pendingReset;
+    }
+
+    std::uint64_t ResetEpoch() {
+        std::lock_guard lock(mutex);
+        return resetEpoch;
+    }
+
+    // Defer classification of the first local AudioConverterReset: natural EOF
+    // immediately follows Reset with Dispose (which clears pendingReset and
+    // drains/seals the terminal tail), whereas local seek/reuse either issues a
+    // second Reset or feeds new PCM into the same converter. Preserves `active`
+    // so an inactive prefetched queue is never prematurely promoted.
+    bool BeginOrEscalateReset() {
+        std::lock_guard lock(mutex);
+        ++resetEpoch;
+        if (pendingReset) {
+            pendingReset = false;
+            ++writeEpoch;
+            readOffset = 0;
+            writeOffset = 0;
+            sizeBytes = 0;
+            abandoned = false;
+            spaceAvailable.notify_all();
+            return true;
+        }
+        pendingReset = true;
+        return false;
+    }
+
+    InputResetAction OnNewInputCandidate(std::uint64_t preInputResetEpoch) {
+        std::lock_guard lock(mutex);
+        if (abandoned || resetEpoch != preInputResetEpoch) {
+            return InputResetAction::DiscardStaleRace;
+        }
+        if (pendingReset) {
+            pendingReset = false;
+            ++writeEpoch;
+            readOffset = 0;
+            writeOffset = 0;
+            sizeBytes = 0;
+            abandoned = false;
+            spaceAvailable.notify_all();
+            return InputResetAction::CommitSeekAndAccept;
+        }
+        return InputResetAction::None;
+    }
+
+    void ClearPendingResetForEof() {
+        std::lock_guard lock(mutex);
+        pendingReset = false;
+    }
+
     void Abandon() {
         std::lock_guard lock(mutex);
         ++writeEpoch;
+        ++resetEpoch;
         active = false;
         abandoned = true;
+        pendingReset = false;
         readOffset = 0;
         writeOffset = 0;
         sizeBytes = 0;
@@ -1618,14 +1677,20 @@ std::uint32_t ReadBigEndianU32(const std::uint8_t* bytes) {
 bool ParseAlacSpecificConfig(const void* data, std::uint32_t dataSize,
                              std::uint32_t& bitDepth, std::uint32_t& channels,
                              std::uint32_t& sampleRate, std::uint32_t& configOffset) {
-    namespace offsets = ammod::apple_private::alac_cookie;
-    if (!data || dataSize < offsets::kConfigBytes) return false;
+    // Public ALACSpecificConfig wire format (24-byte big-endian struct, bare or
+    // preceded by 1 or 2 12-byte MP4 atom headers; see ALACMagicCookieDescription.txt).
+    constexpr std::array<std::uint32_t, 3> kCandidateOffsets{0, 12, 24};
+    constexpr std::uint32_t kConfigBytes = 24;
+    constexpr std::uint32_t kBitDepthOffset = 5;
+    constexpr std::uint32_t kChannelsOffset = 9;
+    constexpr std::uint32_t kSampleRateOffset = 20;
+    if (!data || dataSize < kConfigBytes) return false;
     const auto* bytes = static_cast<const std::uint8_t*>(data);
-    for (const auto offset : offsets::kCandidateOffsets) {
-        if (offset + offsets::kConfigBytes > dataSize) continue;
-        const auto candidateBits = static_cast<std::uint32_t>(bytes[offset + offsets::kBitDepth]);
-        const auto candidateChannels = static_cast<std::uint32_t>(bytes[offset + offsets::kChannels]);
-        const auto candidateRate = ReadBigEndianU32(bytes + offset + offsets::kSampleRate);
+    for (const auto offset : kCandidateOffsets) {
+        if (offset + kConfigBytes > dataSize) continue;
+        const auto candidateBits = static_cast<std::uint32_t>(bytes[offset + kBitDepthOffset]);
+        const auto candidateChannels = static_cast<std::uint32_t>(bytes[offset + kChannelsOffset]);
+        const auto candidateRate = ReadBigEndianU32(bytes + offset + kSampleRateOffset);
         if ((candidateBits == 16 || candidateBits == 24 ||
              candidateBits == 32) && candidateChannels > 0 && candidateChannels <= 8 &&
             candidateRate >= 8000 && candidateRate <= 768000) {
@@ -1831,10 +1896,10 @@ DWORD WINAPI QualityLockHookLoop(void*) {
     while (!InstallQualityLockHooks()) {
         ammod::quality::SetEnabled(false);
         if (ammod::quality::Unavailable()) {
-            // The loaded CoreMedia image is not the verified build; the raw-RVA
-            // quality hook must never be written into it. Leave the policy off
-            // for the life of this process instead of retrying forever.
-            Log(L"Quality lock permanently disabled for this process: unverified CoreMedia build");
+            // CoreMedia lacked required named exports or failed the install-time
+            // behavioral self-test. Leave the quality lock permanently off for
+            // this process instead of retrying forever.
+            Log(L"Quality lock permanently disabled for this process: CoreMedia named-export self-test unavailable");
             return 0;
         }
         Sleep(250);
@@ -2375,7 +2440,8 @@ bool ConvertV2LocalToCanonical(const LocalPcmQueue& queue, const BYTE* raw,
 }
 
 bool DrainV2LocalQueue(void* converter, const std::shared_ptr<LocalPcmQueue>& queue) {
-    if (!converter || !queue || !queue->active || !g_audioCoreRuntime.IsConverterBound(converter)) {
+    if (!converter || !queue || !queue->IsActive() || queue->HasPendingReset() ||
+        !g_audioCoreRuntime.IsConverterBound(converter)) {
         return false;
     }
     thread_local std::array<BYTE, ammod::audio_v2::kMaxBlockFrames * 8u> raw{};
@@ -2526,13 +2592,18 @@ AppleOSStatus __cdecl HookV2AudioConverterNewSpecific(
     return result;
 }
 
+// CoreAudio AudioConverter FourCC property IDs.
+constexpr std::uint32_t kAudioConverterPropertyCursor = 0x63706563u; // 'cpec'
+constexpr std::uint32_t kAudioConverterPropertyCurrentInputDescription = 0x61636964u; // 'acid'
+constexpr std::uint32_t kAudioConverterPropertyCurrentOutputDescription = 0x61636F64u; // 'acod'
+
 AppleOSStatus __cdecl HookV2AudioConverterSetProperty(void* converter,
                                                       std::uint32_t propertyId,
                                                       std::uint32_t dataSize,
                                                       const void* data) {
     if (ammod::ProcessExiting()) return g_v2OriginalAudioConverterSetProperty ? g_v2OriginalAudioConverterSetProperty(converter, propertyId, dataSize, data) : -1;
     const bool serializedCursorUpdate = propertyId ==
-        ammod::apple_private::audio_converter_property::kCursor &&
+        kAudioConverterPropertyCursor &&
         g_nativeP0Puller.Tracks(converter);
     std::unique_lock<std::mutex> p0PropertyLock;
     if (serializedCursorUpdate) p0PropertyLock = std::unique_lock<std::mutex>(g_p0FillMutex);
@@ -2582,9 +2653,9 @@ AppleOSStatus __cdecl HookV2AudioConverterSetProperty(void* converter,
                     std::uint32_t sourceSize = sizeof(refreshedSource);
                     std::uint32_t destinationSize = sizeof(refreshedDestination);
                     const auto sourceResult = g_v2OriginalAudioConverterGetProperty(
-                        converter, ammod::apple_private::audio_converter_property::kCurrentInputDescription, &sourceSize, &refreshedSource);
+                        converter, kAudioConverterPropertyCurrentInputDescription, &sourceSize, &refreshedSource);
                     const auto destinationResult = g_v2OriginalAudioConverterGetProperty(
-                        converter, ammod::apple_private::audio_converter_property::kCurrentOutputDescription, &destinationSize,
+                        converter, kAudioConverterPropertyCurrentOutputDescription, &destinationSize,
                         &refreshedDestination);
                     Log(L"v2 ALAC cookie refresh query converter=" +
                         std::to_wstring(reinterpret_cast<std::uintptr_t>(converter)) +
@@ -2659,19 +2730,19 @@ AppleOSStatus __cdecl HookV2AudioConverterGetProperty(void* converter,
     }
     if (result == 0 && g_audioCoreRuntime.UiEnabled() && data && dataSize &&
         *dataSize >= sizeof(AudioStreamBasicDescription) &&
-        (propertyId == ammod::apple_private::audio_converter_property::kCurrentInputDescription ||
-         propertyId == ammod::apple_private::audio_converter_property::kCurrentOutputDescription)) {
+        (propertyId == kAudioConverterPropertyCurrentInputDescription ||
+         propertyId == kAudioConverterPropertyCurrentOutputDescription)) {
         const auto* format = static_cast<const AudioStreamBasicDescription*>(data);
         Log(L"v2 AudioConverterGetProperty converter=" +
             std::to_wstring(reinterpret_cast<std::uintptr_t>(converter)) +
             L" property=" + AppleFormatIdText(propertyId) + L" " +
             AppleFormatText(format));
-        if (propertyId == ammod::apple_private::audio_converter_property::kCurrentOutputDescription && format->mFormatID == 0x6C70636D &&
+        if (propertyId == kAudioConverterPropertyCurrentOutputDescription && format->mFormatID == 0x6C70636D &&
             g_v2OriginalAudioConverterGetProperty) {
             AudioStreamBasicDescription source{};
             std::uint32_t sourceSize = sizeof(source);
             if (g_v2OriginalAudioConverterGetProperty(
-                    converter, ammod::apple_private::audio_converter_property::kCurrentInputDescription, &sourceSize, &source) == 0 &&
+                    converter, kAudioConverterPropertyCurrentInputDescription, &sourceSize, &source) == 0 &&
                 sourceSize >= sizeof(source) &&
                 (source.mFormatID == 0x716C6163 || source.mFormatID == 0x71616163)) {
                 const auto sourceView = ApplePcmFormatViewFromAsbd(&source);
@@ -2760,6 +2831,7 @@ AppleOSStatus __cdecl HookV2AudioConverterFillComplexBuffer(
         auto* trace = static_cast<NativeInputTraceContext*>(context);
         const auto requested = packets ? *packets : 0u;
         const auto enter = CurrentQpc();
+        const auto preInputResetEpoch = trace->localQueue ? trace->localQueue->ResetEpoch() : 0u;
         const auto result = trace->original(inputConverter, packets, data, descriptions,
                                             trace->userData);
         const auto returned = packets ? *packets : 0u;
@@ -2778,13 +2850,22 @@ AppleOSStatus __cdecl HookV2AudioConverterFillComplexBuffer(
                 list->mBuffers[0].mDataByteSize != 0 && returned != 0 &&
                 list->mBuffers[0].mDataByteSize ==
                     static_cast<std::uint64_t>(returned) * trace->localQueue->bytesPerFrame) {
-                trace->localQueue->Push(list->mBuffers[0].mData,
-                                        list->mBuffers[0].mDataByteSize);
-                if (!trace->localQueue->active) {
-                    g_audioCoreRuntime.RequestLocalSuccessorBind(trace->converter);
-                }
-                if (trace->localQueue->active) {
-                    (void)DrainV2LocalQueue(trace->converter, trace->localQueue);
+                const auto resetAction = trace->localQueue->OnNewInputCandidate(preInputResetEpoch);
+                if (resetAction != LocalPcmQueue::InputResetAction::DiscardStaleRace) {
+                    if (resetAction == LocalPcmQueue::InputResetAction::CommitSeekAndAccept &&
+                        g_audioCoreRuntime.UiEnabled()) {
+                        g_audioCoreRuntime.OnConverterReset(trace->converter, true);
+                        Log(L"v2 pre-SRC PCM deferred reset committed as seek on new input converter=" +
+                            std::to_wstring(reinterpret_cast<std::uintptr_t>(trace->converter)));
+                    }
+                    trace->localQueue->Push(list->mBuffers[0].mData,
+                                            list->mBuffers[0].mDataByteSize);
+                    if (!trace->localQueue->IsActive()) {
+                        g_audioCoreRuntime.RequestLocalSuccessorBind(trace->converter);
+                    }
+                    if (trace->localQueue->IsActive()) {
+                        (void)DrainV2LocalQueue(trace->converter, trace->localQueue);
+                    }
                 }
             }
         }
@@ -2906,20 +2987,6 @@ AppleOSStatus __cdecl HookV2AudioConverterFillComplexBuffer(
 AppleOSStatus __cdecl HookV2AudioConverterReset(void* converter) {
     if (ammod::ProcessExiting()) return g_v2OriginalAudioConverterReset ? g_v2OriginalAudioConverterReset(converter) : -1;
     const auto localQueue = FindV2LocalQueue(converter);
-    bool localSeekReset{};
-    if (localQueue) {
-        std::array<void*, ammod::apple_private::agent_stack::kLocalSeekResetFrames> resetStack{};
-        const auto count = CaptureStackBackTrace(
-            1, static_cast<DWORD>(resetStack.size()), resetStack.data(), nullptr);
-        const auto agentBase = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
-        const auto rva = [agentBase](void* address) -> std::uintptr_t {
-            const auto value = reinterpret_cast<std::uintptr_t>(address);
-            return agentBase && value >= agentBase ? value - agentBase : 0;
-        };
-        localSeekReset = count >= 3 &&
-            ammod::apple_private::agent_stack::MatchesLocalSeekReset(
-                rva(resetStack[0]), rva(resetStack[1]), rva(resetStack[2]));
-    }
     const bool trackedP0 = g_nativeP0Puller.Tracks(converter);
     if (trackedP0) g_nativeP0Puller.PauseForReset(converter);
     std::unique_lock<std::mutex> p0ResetLock;
@@ -2935,34 +3002,19 @@ AppleOSStatus __cdecl HookV2AudioConverterReset(void* converter) {
     }
     if (result == 0 && g_audioCoreRuntime.UiEnabled()) {
         if (trackedP0) g_nativeP0Puller.ResetAfterNativeReset(converter);
-        if (localQueue && localSeekReset) localQueue->FlushForSeek();
-        g_audioCoreRuntime.OnConverterReset(converter, localSeekReset);
-        bool localEndSealed{};
-        std::uint32_t stagingBefore{};
-        std::uint32_t stagingAfter{};
-        if (localQueue && !localSeekReset) {
-            // Local natural EOF resets its converter before Apple enters the
-            // subsequent Dispose/rebuild path. Drain any already-captured local
-            // staging remainder into ACv2 before asking the coordinator to seal;
-            // otherwise a final short block can still be waiting one layer
-            // upstream and appear as PendingSourceFrames()==0 to the terminal gate.
-            stagingBefore = V2LocalQueueAvailableFrames(localQueue);
-            (void)DrainV2LocalQueue(converter, localQueue);
-            stagingAfter = V2LocalQueueAvailableFrames(localQueue);
-            // Direct-selection arm/skip confirmation is handled inside
-            // OnLocalEndOfStream; exact-period EOF simply returns false.
-            localEndSealed = g_audioCoreRuntime.OnLocalEndOfStream(converter);
+        bool escalatedSeek{};
+        if (localQueue) {
+            escalatedSeek = localQueue->BeginOrEscalateReset();
         }
+        g_audioCoreRuntime.OnConverterReset(converter, escalatedSeek);
         if (localQueue) {
             Log(L"v2 pre-SRC PCM reset converter=" +
                 std::to_wstring(reinterpret_cast<std::uintptr_t>(converter)) +
-                L" seekReset=" + std::to_wstring(localSeekReset) +
-                L" flushed=" + std::to_wstring(localSeekReset) +
-                L" stagingBefore=" + std::to_wstring(stagingBefore) +
-                L" stagingAfter=" + std::to_wstring(stagingAfter) +
+                L" escalatedSeek=" + std::to_wstring(escalatedSeek) +
+                L" pendingReset=" + std::to_wstring(localQueue->HasPendingReset()) +
+                L" stagingFrames=" + std::to_wstring(V2LocalQueueAvailableFrames(localQueue)) +
                 L" acv2Available=" + std::to_wstring(
-                    g_audioCoreRuntime.Coordinator().PendingSourceFrames()) +
-                L" eosSealed=" + std::to_wstring(localEndSealed));
+                    g_audioCoreRuntime.Coordinator().PendingSourceFrames()));
         }
     }
     return result;
@@ -2974,13 +3026,11 @@ AppleOSStatus __cdecl HookV2AudioConverterDispose(void* converter) {
     const bool uiEnabled = g_audioCoreRuntime.UiEnabled();
     const bool registeredBefore = uiEnabled && g_audioCoreRuntime.IsConverterRegistered(converter);
 
-    // Natural local EOF can synchronously rebuild the successor AudioUnit from
-    // inside Apple's original AudioConverterDispose. Seal the captured tail
-    // before entering Dispose so nested graph-lifecycle callbacks cannot retire
-    // the old sink before its terminal frames are submitted.
-    // Explicit seek/skip/direct-selection control fences make this return false
-    // for non-natural retirement paths.
+    // Natural local EOF resets its converter right before Dispose without
+    // feeding new PCM. Clear any pending reset so the captured staging tail
+    // drains into ACv2 and seals before Apple's Dispose tears down the graph.
     if (uiEnabled && localQueue) {
+        localQueue->ClearPendingResetForEof();
         (void)DrainV2LocalQueue(converter, localQueue);
     }
     const bool localEndSealed = uiEnabled && localQueue &&

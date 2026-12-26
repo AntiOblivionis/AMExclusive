@@ -644,10 +644,11 @@ void AudioCoreRuntime::OnConverterReset(void* converter, bool forceTimelineRetir
     ControlScope lock(*this);
     const bool bound = boundConverter_.load(std::memory_order_acquire) == converter;
     if (forceTimelineRetire) {
-        // Ordinary local-file seeking has a version-locked Reset fingerprint.
-        // Unlike the streaming natural-repeat Reset, its eager-decoded staging
-        // and already-captured ACv2 frames belong to the old media position and
-        // must not survive into the new timeline.
+        // Local-file seeking is confirmed when the same converter is reset
+        // again or fed new PCM after a pending Reset. Unlike a natural EOF
+        // handoff, its eager-decoded staging and already-captured ACv2 frames
+        // belong to the old media position and must not survive into the new
+        // timeline.
         if (bound) RetireCaptureLocked(true);
         if (graphConverter_ == converter) TryBindGraphLocked();
         Wake();

@@ -21,7 +21,8 @@
 #include <winrt/Microsoft.UI.Xaml.Media.h>
 #include <winrt/Microsoft.UI.Xaml.Data.h>
 #include <winrt/Microsoft.UI.Dispatching.h>
-#include "ApplePlayback.h"
+#include "WinRtMetadataResolver.h"
+#include <inspectable.h>
 
 #include <algorithm>
 #include <array>
@@ -51,7 +52,110 @@ namespace Automation = Microsoft::UI::Xaml::Automation;
 using namespace ammod::ipc;
 using ObserverRef = winrt::weak_ref<Xaml::DependencyObject>;
 using WindowObserverRef = winrt::weak_ref<Xaml::Window>;
-namespace ApplePlayback = ammod::apple_private::playback;
+
+namespace ApplePlayback {
+
+const AmWinRtPlaybackBindings& Bindings() {
+    static std::mutex mutex;
+    static AmWinRtPlaybackBindings cached{};
+    static bool attempted{};
+    static bool resolved{};
+    std::lock_guard lock(mutex);
+    if (!attempted) {
+        attempted = true;
+        resolved = AmResolveWinRtPlaybackBindings(nullptr, &cached);
+    }
+    if (!resolved) winrt::throw_hresult(E_NOINTERFACE);
+    return cached;
+}
+
+template <typename OutValue>
+HRESULT InvokeGetter(::IInspectable* object, const AmWinRtMethodBinding& binding,
+                     OutValue* out) noexcept {
+    if (!object || !out || !binding.valid || binding.vtableSlot < 6u) return E_NOINTERFACE;
+    void* iface{};
+    HRESULT hr = object->QueryInterface(binding.iid, &iface);
+    if (FAILED(hr) || !iface) return FAILED(hr) ? hr : E_NOINTERFACE;
+    auto** vtable = *reinterpret_cast<void***>(iface);
+    using GetterFn = HRESULT(__stdcall*)(void*, OutValue*);
+    const auto getter = reinterpret_cast<GetterFn>(vtable[binding.vtableSlot]);
+    hr = getter(iface, out);
+    reinterpret_cast<::IUnknown*>(iface)->Release();
+    return hr;
+}
+
+struct ObservableObject : winrt::Windows::Foundation::IInspectable {
+    using IInspectable::IInspectable;
+
+    winrt::event_token PropertyChanged(
+        winrt::Microsoft::UI::Xaml::Data::PropertyChangedEventHandler const& handler) const {
+        return as<winrt::Microsoft::UI::Xaml::Data::INotifyPropertyChanged>().PropertyChanged(handler);
+    }
+
+    void PropertyChanged(winrt::event_token token) const {
+        as<winrt::Microsoft::UI::Xaml::Data::INotifyPropertyChanged>().PropertyChanged(token);
+    }
+};
+
+struct PlayerState : ObservableObject {
+    using ObservableObject::ObservableObject;
+
+    bool IsPlaying() const {
+        unsigned char value{};
+        winrt::check_hresult(InvokeGetter(
+            static_cast<::IInspectable*>(winrt::get_abi(*this)), Bindings().isPlaying, &value));
+        return value != 0;
+    }
+
+    bool IsPaused() const {
+        unsigned char value{};
+        winrt::check_hresult(InvokeGetter(
+            static_cast<::IInspectable*>(winrt::get_abi(*this)), Bindings().isPaused, &value));
+        return value != 0;
+    }
+};
+
+struct NowPlayingItem : ObservableObject {
+    using ObservableObject::ObservableObject;
+
+    std::uint64_t PlayQueueItemID() const {
+        std::uint64_t value{};
+        winrt::check_hresult(InvokeGetter(
+            static_cast<::IInspectable*>(winrt::get_abi(*this)), Bindings().playQueueItemId, &value));
+        return value;
+    }
+};
+
+struct Player : ObservableObject {
+    using ObservableObject::ObservableObject;
+
+    static Player Current() {
+        const auto& bindings = Bindings();
+        auto factory = winrt::get_activation_factory<
+            winrt::Windows::Foundation::IActivationFactory>(L"AMP.Services.Player");
+        void* value{};
+        winrt::check_hresult(InvokeGetter(
+            static_cast<::IInspectable*>(winrt::get_abi(factory)),
+            bindings.playerCurrent, &value));
+        return {value, winrt::take_ownership_from_abi};
+    }
+
+    ApplePlayback::PlayerState PlayerState() const {
+        void* value{};
+        winrt::check_hresult(InvokeGetter(
+            static_cast<::IInspectable*>(winrt::get_abi(*this)), Bindings().playerState, &value));
+        return {value, winrt::take_ownership_from_abi};
+    }
+
+    ApplePlayback::NowPlayingItem NowPlayingItem() const {
+        void* value{};
+        winrt::check_hresult(InvokeGetter(
+            static_cast<::IInspectable*>(winrt::get_abi(*this)), Bindings().nowPlayingItem, &value));
+        return {value, winrt::take_ownership_from_abi};
+    }
+};
+
+} // namespace ApplePlayback
 
 HMODULE g_module{};
 std::filesystem::path g_logPath;
@@ -1064,11 +1168,12 @@ void RefreshPlaybackState(const std::shared_ptr<UiWindowContext>& context) noexc
         const bool playing = state.IsPlaying(), paused = state.IsPaused();
         const auto observed = ammod::ui::ClassifyPlaybackState(playing, paused);
         if (!g_playbackObserverOwner.load()) {
-            // One line per attach: identifies which private ABI generation the
-            // live Apple Music build exposes (1.6.x legacy vs 1.7+ re-IID'd).
-            Log(L"Apple player observation attached abi=" +
-                std::wstring(ApplePlayback::PlayerAbiName(
-                    ApplePlayback::DetectPlayerAbi(player))));
+            const auto& bindings = ApplePlayback::Bindings();
+            Log(L"Apple player observation attached via WinMD metadata"
+                L" (playerStateSlot=" + std::to_wstring(bindings.playerState.vtableSlot) +
+                L" nowPlayingSlot=" + std::to_wstring(bindings.nowPlayingItem.vtableSlot) +
+                L" playQueueItemIdSlot=" + std::to_wstring(bindings.playQueueItemId.vtableSlot) +
+                L")");
         }
         g_playbackObserverOwner.store(context.get());
         context->playbackError = 0;

@@ -10,8 +10,8 @@ using SubtypeFactory = std::int32_t(__cdecl*)(void*, void*, void*, void**);
 using LogFunction = void(*)(const std::wstring&);
 
 bool Install(HMODULE coreMedia, HMODULE coreFoundation, LogFunction log);
-// True once Install has rejected the loaded CoreMedia image as a build other
-// than the verified one. Install never succeeds afterwards in this process.
+// True once Install has rejected the loaded CoreMedia image (missing named
+// exports or failed behavioral self-test). Install never succeeds afterwards.
 bool Unavailable() noexcept;
 void SetEnabled(bool enabled) noexcept;
 std::int32_t CreateStrictLosslessFilter(SubtypeFactory factory, void* allocator,
