@@ -2637,12 +2637,13 @@ AppleOSStatus __cdecl HookV2AudioConverterSetProperty(void* converter,
                     std::to_wstring(reinterpret_cast<std::uintptr_t>(converter)) +
                     L" rate=" + std::to_wstring(rate) + L" channels=" +
                     std::to_wstring(channels) + L" bits=" + std::to_wstring(bits));
-                g_audioCoreRuntime.OnConverterSourcePrecision(converter, bits, rate, channels);
                 // Apple can create the long-lived decoder through an internal
                 // component path that never calls the exported
                 // AudioConverterNew/NewSpecific functions. Refresh both ASBDs
-                // through the original GetProperty trampoline so that this
-                // cookie-bearing handle becomes a registered P0 candidate.
+                // and register this cookie-bearing handle BEFORE calling
+                // OnConverterSourcePrecision so precision updates this exact
+                // converter instead of falling back to an unrelated same-rate
+                // converter already playing in the registry.
                 Log(L"v2 ALAC cookie refresh enter converter=" +
                     std::to_wstring(reinterpret_cast<std::uintptr_t>(converter)) +
                     L" getProperty=" + std::to_wstring(
@@ -2680,7 +2681,7 @@ AppleOSStatus __cdecl HookV2AudioConverterSetProperty(void* converter,
                                                        converter, _ReturnAddress());
                             g_audioCoreRuntime.OnConverterCreated(
                                 converter, sourceView, destinationView,
-                                g_threadGraphFormat.observationId, true);
+                                g_threadGraphFormat.observationId, true, bits);
                             Log(L"v2 converter ASBD refreshed after ALAC cookie converter=" +
                                 std::to_wstring(reinterpret_cast<std::uintptr_t>(converter)) +
                                 L" sourceRate=" +
@@ -2704,6 +2705,7 @@ AppleOSStatus __cdecl HookV2AudioConverterSetProperty(void* converter,
                             L" destinationResult=" + std::to_wstring(destinationResult));
                     }
                 }
+                g_audioCoreRuntime.OnConverterSourcePrecision(converter, bits, rate, channels);
             }
         }
     }

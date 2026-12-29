@@ -181,7 +181,8 @@ public:
     void OnConverterCreated(void* converter, const ApplePcmFormatView& source,
                             const ApplePcmFormatView& destination,
                             std::uint64_t observationId,
-                            bool descriptorRefresh = false) noexcept;
+                            bool descriptorRefresh = false,
+                            std::uint32_t explicitSourceBitDepth = 0) noexcept;
     void OnConverterSourcePrecision(void* converter, std::uint32_t sourceBitDepth,
                                     std::uint32_t sampleRate,
                                     std::uint32_t channels) noexcept;

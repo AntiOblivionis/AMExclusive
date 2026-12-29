@@ -500,7 +500,8 @@ void AudioCoreRuntime::OnConverterCreated(void* converter,
                                            const ApplePcmFormatView& source,
                                            const ApplePcmFormatView& destination,
                                            std::uint64_t observationId,
-                                           bool descriptorRefresh) noexcept {
+                                           bool descriptorRefresh,
+                                           std::uint32_t explicitSourceBitDepth) noexcept {
     if (!UiEnabled() || !converter || destination.formatId != kAppleLinearPcm ||
         (destination.formatFlags & kAppleFormatFlagIsFloat) == 0 ||
         destination.bitsPerChannel != 32 || destination.channelsPerFrame != 2 ||
@@ -509,9 +510,13 @@ void AudioCoreRuntime::OnConverterCreated(void* converter,
         return;
     }
 
-    const auto sourceBits = (source.bitsPerChannel == 16 ||
-                             source.bitsPerChannel == 24 || source.bitsPerChannel == 32)
+    const auto asbdSourceBits = (source.bitsPerChannel == 16 ||
+                                 source.bitsPerChannel == 24 || source.bitsPerChannel == 32)
         ? source.bitsPerChannel : 0u;
+    const auto explicitBits = (explicitSourceBitDepth == 16 ||
+                               explicitSourceBitDepth == 24 || explicitSourceBitDepth == 32)
+        ? explicitSourceBitDepth : 0u;
+    const auto sourceBits = asbdSourceBits != 0 ? asbdSourceBits : explicitBits;
     const bool localPcm = source.formatId == kAppleLinearPcm;
     const bool decodedLossyAac = IsLossyAacFormat(source.formatId);
     // AAC is lossy before P0, so the compressed stream has no source integer
@@ -572,13 +577,16 @@ void AudioCoreRuntime::OnConverterCreated(void* converter,
             ArmPendingCaptureLocked(refreshed);
         }
     }
-    const auto pendingRate = pendingCompressedRate_.load(std::memory_order_acquire);
-    const auto pendingChannels = pendingCompressedChannels_.load(std::memory_order_acquire);
-    const auto pendingBits = pendingCompressedBits_.load(std::memory_order_acquire);
-    if (source.formatId == kAlac || source.formatId == kQlac) {
+    if ((source.formatId == kAlac || source.formatId == kQlac) && sourceBits == 0) {
+        const auto pendingRate = pendingCompressedRate_.load(std::memory_order_acquire);
+        const auto pendingChannels = pendingCompressedChannels_.load(std::memory_order_acquire);
+        const auto pendingBits = pendingCompressedBits_.load(std::memory_order_acquire);
         if (pendingRate == destination.sampleRate && pendingChannels == destination.channelsPerFrame &&
             IsSupportedSourceDepth(static_cast<std::uint16_t>(pendingBits))) {
             registry_.UpdateSourcePrecision(converter, pendingBits, pendingRate, pendingChannels);
+            pendingCompressedRate_.store(0, std::memory_order_release);
+            pendingCompressedChannels_.store(0, std::memory_order_release);
+            pendingCompressedBits_.store(0, std::memory_order_release);
         }
     }
 }
@@ -609,9 +617,6 @@ void AudioCoreRuntime::OnConverterSourcePrecision(void* converter,
                                                   std::uint32_t sampleRate,
                                                   std::uint32_t channels) noexcept {
     if (!UiEnabled()) return;
-    pendingCompressedRate_.store(sampleRate, std::memory_order_release);
-    pendingCompressedChannels_.store(channels, std::memory_order_release);
-    pendingCompressedBits_.store(sourceBitDepth, std::memory_order_release);
     void* matchedConverter = nullptr;
     const bool direct = registry_.UpdateSourcePrecision(
         converter, sourceBitDepth, sampleRate, channels);
@@ -620,6 +625,15 @@ void AudioCoreRuntime::OnConverterSourcePrecision(void* converter,
                                              matchedConverter);
     } else {
         matchedConverter = converter;
+    }
+    if (matchedConverter) {
+        pendingCompressedRate_.store(0, std::memory_order_release);
+        pendingCompressedChannels_.store(0, std::memory_order_release);
+        pendingCompressedBits_.store(0, std::memory_order_release);
+    } else {
+        pendingCompressedRate_.store(sampleRate, std::memory_order_release);
+        pendingCompressedChannels_.store(channels, std::memory_order_release);
+        pendingCompressedBits_.store(sourceBitDepth, std::memory_order_release);
     }
     ControlScope lock(*this);
     if (!graphConverter_ && graphUnit_ && graphRate_ == sampleRate &&

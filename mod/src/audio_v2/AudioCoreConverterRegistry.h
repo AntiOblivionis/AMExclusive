@@ -148,7 +148,11 @@ public:
     // while the float32 P0 converter was created immediately before it.  The
     // two handles are therefore not guaranteed to be identical.  Resolve
     // that cross-handle relation on the coordinator thread by selecting the
-    // newest compressed registration for the same decoded rate/channel pair.
+    // newest provisional (unbound, precision-unknown) compressed registration
+    // for the same decoded rate/channel pair.  Never overwrite a slot that is
+    // already bound or already carries a known source bit depth, or a
+    // prefetched next-track cookie at the same sample rate will corrupt the
+    // currently playing converter's precision.
     bool UpdateCompressedPrecision(std::uint32_t sourceBitDepth,
                                    std::uint32_t sampleRate,
                                    std::uint32_t channels,
@@ -163,6 +167,10 @@ public:
             if (slot.key.load(std::memory_order_acquire) <= kReservedKey ||
                 slot.rate.load(std::memory_order_relaxed) != sampleRate ||
                 slot.channels.load(std::memory_order_relaxed) != channels) {
+                continue;
+            }
+            if (slot.bound.load(std::memory_order_acquire) ||
+                slot.sourceBitDepth.load(std::memory_order_acquire) != 0) {
                 continue;
             }
             const auto encoded = slot.encodedFormat.load(std::memory_order_relaxed);
