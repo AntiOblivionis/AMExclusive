@@ -84,11 +84,15 @@ target_compile_definitions(am_exclusive_hook PRIVATE UNICODE _UNICODE WIN32_LEAN
 target_link_libraries(am_exclusive_hook PRIVATE minhook ole32 uuid advapi32 avrt)
 set_target_properties(am_exclusive_hook PROPERTIES OUTPUT_NAME "am-exclusive-hook")
 
-add_library(am_exclusive_ui SHARED src/UiAdapter.cpp src/IpcTransport.cpp src/WinRtMetadataResolver.c)
+set(ui_assets "${CMAKE_CURRENT_SOURCE_DIR}/../assets")
+set_property(SOURCE src/UiAssets.rc PROPERTY OBJECT_DEPENDS
+  "${ui_assets}/nixie.png" "${ui_assets}/ame-logo.svg" "${ui_assets}/ame-logo-dark.svg")
+add_library(am_exclusive_ui SHARED
+  src/UiAdapter.cpp src/UiAssets.rc src/IpcTransport.cpp src/WinRtMetadataResolver.c)
 add_dependencies(am_exclusive_ui generate_winui_projection)
-target_include_directories(am_exclusive_ui PRIVATE src "${WINRT_GENERATED_DIR}")
+target_include_directories(am_exclusive_ui PRIVATE src "${WINRT_GENERATED_DIR}" "${ui_assets}")
 target_compile_definitions(am_exclusive_ui PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_link_libraries(am_exclusive_ui PRIVATE advapi32 ole32 runtimeobject windowsapp)
+target_link_libraries(am_exclusive_ui PRIVATE advapi32 ole32 runtimeobject windowsapp shlwapi)
 set_target_properties(am_exclusive_ui PROPERTIES OUTPUT_NAME "am-exclusive-ui")
 
 add_executable(am_exclusive_media_control src/MediaSessionControl.cpp)
