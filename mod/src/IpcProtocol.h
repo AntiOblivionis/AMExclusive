@@ -138,6 +138,7 @@ inline bool IsValid(const Message& message) noexcept {
 }
 
 inline ErrorCategory CategorizeAudioError(HRESULT hr) noexcept {
+    if (ammod::audio::IsHardwareBufferRejection(hr)) return ErrorCategory::BufferSizeNotAligned;
     switch (hr) {
     case S_OK: return ErrorCategory::None;
     case ammod::audio::kUnsupportedLocalInt32:
@@ -153,7 +154,6 @@ inline ErrorCategory CategorizeAudioError(HRESULT hr) noexcept {
     case AUDCLNT_E_DEVICE_IN_USE: return ErrorCategory::DeviceInUse;
     case AUDCLNT_E_DEVICE_INVALIDATED: return ErrorCategory::DeviceInvalidated;
     case AUDCLNT_E_SERVICE_NOT_RUNNING: return ErrorCategory::AudioServiceUnavailable;
-    case AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED: return ErrorCategory::BufferSizeNotAligned;
     case HRESULT_FROM_WIN32(ERROR_NOT_FOUND):
     case AUDCLNT_E_ENDPOINT_CREATE_FAILED: return ErrorCategory::EndpointUnavailable;
     default: return ErrorCategory::InitializeFailed;

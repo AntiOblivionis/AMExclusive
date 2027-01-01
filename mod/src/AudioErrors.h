@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include <audioclient.h>
 
 namespace ammod::audio {
 
@@ -14,9 +15,16 @@ inline constexpr HRESULT kExclusiveFormatUnavailable =
 inline constexpr HRESULT kEndpointDrainTimeout =
     MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, 0x204);
 
+constexpr bool IsHardwareBufferRejection(HRESULT error) noexcept {
+    return error == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED ||
+           error == AUDCLNT_E_BUFFER_SIZE_ERROR ||
+           error == AUDCLNT_E_INVALID_DEVICE_PERIOD ||
+           error == AUDCLNT_E_BUFDURATION_PERIOD_NOT_EQUAL;
+}
+
 constexpr bool IsPlaybackRejection(HRESULT error) noexcept {
     return error == kUnsupportedLocalInt32 || error == kBitPerfectFormatUnavailable ||
-           error == kExclusiveFormatUnavailable;
+           error == kExclusiveFormatUnavailable || IsHardwareBufferRejection(error);
 }
 
 } // namespace ammod::audio

@@ -39,6 +39,7 @@
 #include <memory>
 #include <new>
 #include <numbers>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -4135,13 +4136,16 @@ DWORD WINAPI PipeClientLoop(void*) {
         std::uint64_t lastStatusGeneration = 0;
 
         Message incoming{};
-        bool followDefault = false;
+        std::optional<ammod::audio_v2::AudioCoreOutputSettings> output;
         while (g_ipcConnected.load()) {
-            if (followDefault && devices.Changed()) {
+            if (output && output->followDefault && devices.Changed()) {
                 // Windows can briefly report no default between removal and
                 // promotion. Wait for the replacement notification in that gap.
                 auto id = devices.DefaultId();
-                if (!id.empty()) g_audioCoreRuntime.SetOutputDevice(std::move(id), true);
+                if (!id.empty() && id != output->endpointId) {
+                    output->endpointId = std::move(id);
+                    g_audioCoreRuntime.SetOutputSettings(*output);
+                }
             }
             OutboundAgentEvent outbound{};
             const bool hasOutbound = TakeOutboundAgentEvent(outbound);
@@ -4169,17 +4173,25 @@ DWORD WINAPI PipeClientLoop(void*) {
                 const bool enabled = incoming.enabledIntent != 0;
                 const auto hardwareBufferMs = incoming.hardwareBufferMs
                     ? incoming.hardwareBufferMs : 20u;
-                g_audioCoreRuntime.SetHardwareBufferMilliseconds(hardwareBufferMs);
-                g_audioCoreRuntime.SetAllowResampling(incoming.allowResampling != 0);
-                g_audioCoreRuntime.SetOutputOverrides(incoming.outputOverrides);
-                incoming.endpointId[kEndpointIdChars - 1] = 0;
-                const bool useDefault = enabled && (incoming.minor < 4 || !incoming.endpointId[0]);
-                if (useDefault && !followDefault) {
-                    g_audioCoreRuntime.SetOutputDevice(devices.DefaultId(), true);
-                } else if (enabled && !useDefault) {
-                    g_audioCoreRuntime.SetOutputDevice(incoming.endpointId, false);
+                if (enabled) {
+                    if (!output) output.emplace();
+                    incoming.endpointId[kEndpointIdChars - 1] = 0;
+                    const bool useDefault = incoming.minor < 4 || !incoming.endpointId[0];
+                    // Resolve Windows devices on this thread, outside the audio
+                    // control lock. Publish all fields together, including on reconnect.
+                    if (!useDefault) {
+                        output->endpointId = incoming.endpointId;
+                    } else if (!output->followDefault || output->endpointId.empty()) {
+                        output->endpointId = devices.DefaultId();
+                    }
+                    output->followDefault = useDefault;
+                    output->hardwareBufferMs = hardwareBufferMs;
+                    output->allowResampling = incoming.allowResampling != 0;
+                    output->outputOverrides = incoming.outputOverrides;
+                    g_audioCoreRuntime.SetOutputSettings(*output);
+                } else {
+                    output.reset();
                 }
-                followDefault = useDefault;
                 g_ipcEnabled.store(enabled, std::memory_order_release);
                 if (!enabled) g_nativeP0Puller.DisableForUiOff();
                 g_audioCoreGate.SetUiEnabled(enabled);

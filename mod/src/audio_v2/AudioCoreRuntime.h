@@ -142,6 +142,14 @@ struct AudioCoreRuntimeEventSnapshot final {
     AudioCoreRuntimeDiagnostics diagnostics{};
 };
 
+struct AudioCoreOutputSettings final {
+    std::uint32_t hardwareBufferMs{20};
+    bool allowResampling{};
+    audio::OutputOverrides outputOverrides{};
+    std::wstring endpointId; // Resolved render endpoint, including when following Windows.
+    bool followDefault{true};
+};
+
 // Production bridge for the v2 core. Hook entry points call the converter and
 // AudioUnit methods here; all endpoint ownership transitions happen on the
 // private worker thread. The only callback-thread operation is copying the
@@ -161,10 +169,7 @@ public:
     // join and the control mutex instead of hanging the exiting thread.
     void AbandonForProcessExit() noexcept;
     void SetUiEnabled(bool enabled) noexcept;
-    void SetHardwareBufferMilliseconds(std::uint32_t milliseconds) noexcept;
-    void SetAllowResampling(bool enabled) noexcept;
-    void SetOutputOverrides(audio::OutputOverrides overrides) noexcept;
-    void SetOutputDevice(std::wstring endpoint, bool followDefault) noexcept;
+    void SetOutputSettings(AudioCoreOutputSettings settings) noexcept;
     bool UiEnabled() const noexcept { return uiEnabled_.load(std::memory_order_acquire); }
 
     // UI transport intents are control-plane only. They gate when the exact
@@ -337,6 +342,7 @@ private:
         const AudioCoreRuntime& runtime_;
         std::unique_lock<std::mutex> lock_;
     };
+    bool EndpointSwitchPendingLocked() const noexcept;
     void TryBindGraphLocked() noexcept;
     void TryActivateLocked() noexcept;
     void TryResumePausedSinkLocked(bool requireFreshProducer = false) noexcept;
@@ -350,7 +356,7 @@ private:
     void RetireCaptureLocked(bool keepGraph, bool keepPendingCapture = false) noexcept;
     bool BuildFormat(const ConverterRegistrationSnapshot& snapshot,
                      PcmFormat& output) const noexcept;
-    std::uint32_t PeriodFrames(std::uint32_t sampleRate) const noexcept;
+    std::uint32_t PeriodFramesLocked(std::uint32_t sampleRate) const noexcept;
     static int RankConverterForRegistry(void* converter, void* context) noexcept;
 
     AudioCoreRuntimeCallbacks callbacks_{};
@@ -358,9 +364,6 @@ private:
     std::atomic<bool> uiEnabled_{};
     std::atomic<bool> workerStop_{};
     std::atomic<bool> abandoned_{};
-    std::atomic<std::uint32_t> hardwareBufferMs_{20};
-    std::atomic<bool> allowResampling_{};
-    std::atomic<audio::OutputOverrides> outputOverrides_{};
     HANDLE wakeEvent_{};
     HANDLE workerThread_{};
 
@@ -461,8 +464,8 @@ private:
     std::uint64_t nextMediaGeneration_{1};
     std::atomic<std::uint64_t> boundMediaGeneration_{};
     std::uint32_t requiredPrebufferFrames_{};
-    std::wstring outputDevice_;
-    bool followDefault_{true};
+    // Protected by controlMutex_. A bind reads one complete broker status.
+    AudioCoreOutputSettings outputSettings_;
     ULONGLONG defaultChangeDeadline_{};
     ULONGLONG nextTelemetryTick_{};
     // Read-only classifier snapshots continue while the UI switch is Off.
