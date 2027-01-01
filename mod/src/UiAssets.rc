@@ -1,0 +1,3 @@
+AME_NIXIE     RCDATA "nixie.png"
+AME_LOGO      RCDATA "ame-logo.svg"
+AME_LOGO_DARK RCDATA "ame-logo-dark.svg"
