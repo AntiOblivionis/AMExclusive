@@ -1,3 +1,12 @@
+# Output device switch probe
+
+Build the optional target with `cmake --build <build-directory> --config Release --target am_exclusive_output_probe`.
+Run the resulting executable without arguments to list active render devices and IDs.
+To verify switching, pass `--switch "<first ID>" "<second ID>"` for two idle non-default
+devices. The probe acquires them in exclusive mode and submits silence. It checks
+selection during capture, running and paused switches, resume, native suppression
+and default-device stability. It does not launch or modify Apple Music.
+
 # WASAPI drain hardware regression probe
 
 Build explicitly (the target is excluded from normal builds):

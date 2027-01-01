@@ -16,6 +16,15 @@ target_include_directories(am_exclusive_drain_probe PRIVATE src)
 target_compile_definitions(am_exclusive_drain_probe PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(am_exclusive_drain_probe PRIVATE ole32 uuid avrt)
 
+# Lists endpoints by default. Explicit --switch tests two idle non-default devices with silence.
+add_executable(am_exclusive_output_probe EXCLUDE_FROM_ALL
+  tests/OutputDeviceProbe.cpp src/audio_v2/AudioCoreCoordinator.cpp
+  src/audio_v2/ResampledPcmSource.cpp src/audio_v2/WasapiExclusiveSink.cpp)
+target_include_directories(am_exclusive_output_probe PRIVATE
+  src "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/rigtorp-SPSCQueue/include")
+target_compile_definitions(am_exclusive_output_probe PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(am_exclusive_output_probe PRIVATE ole32 uuid avrt)
+
 include(FetchContent)
 FetchContent_Declare(
   minhook

@@ -27,6 +27,13 @@ public:
                       std::uint32_t maxOutputFrames) noexcept;
     void Reset() noexcept;
 
+    // Only within the same capture generation, after joining the old render
+    // thread. Preserve staged PCM and filter history when the new DAC accepts
+    // the same output and the existing staging allocation fits its period.
+    bool CanReuse(const PcmFormat& output, std::uint32_t period) const noexcept {
+        return source_ && output_ == output && period <= maxOutputFrames_;
+    }
+
     HRESULT Prepare(std::uint32_t capacityFrames) noexcept override;
     bool CanProvide(std::uint32_t capacityFrames) const noexcept override;
     std::size_t AvailableFrames() const noexcept override;

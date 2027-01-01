@@ -185,6 +185,9 @@ foreach ($existingIni in @(
         if ($line -match '^\s*(output_override_16|output_override_24)\s*=\s*(16/16|16/24|16/32|24/24|24/32|32/32)\s*$') {
             $preservedOverrides[$Matches[1].ToLowerInvariant()] = $Matches[2]
         }
+        if ($line -match '^\s*output_device\s*=\s*([^"\r\n]{1,255})$') {
+            $preservedOverrides['output_device'] = $Matches[1].Trim().Replace('$', '$$')
+        }
         if ($line -match '^\s*allow_resampling\s*=\s*([01])\s*$') {
             $preservedAllowResampling = [int]$Matches[1]
         }

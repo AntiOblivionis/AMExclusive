@@ -135,14 +135,8 @@ HRESULT AudioCoreCoordinator::OpenEndpoint() noexcept {
     if (!queue_ || !source_ || !gate_.CanOpenEndpoint(token_)) return E_UNEXPECTED;
     if (queue_->Size() == 0) return E_PENDING;
 
-    HRESULT hr = sink_.Open(config_.sink);
-    if (SUCCEEDED(hr) && IsConverting()) {
-        hr = resampledSource_.Configure(*source_, sourceFormat_, sink_.Format(),
-                                         sink_.BufferFrames());
-    }
+    const HRESULT hr = OpenSink();
     if (FAILED(hr)) {
-        sink_.Close();
-        resampledSource_.Reset();
         outputGate_.Reset();
         gate_.Fail(token_);
         return hr;
@@ -154,6 +148,44 @@ HRESULT AudioCoreCoordinator::OpenEndpoint() noexcept {
         return E_UNEXPECTED;
     }
     return S_OK;
+}
+
+HRESULT AudioCoreCoordinator::OpenSink() noexcept {
+    HRESULT hr = sink_.Open(config_.sink);
+    if (SUCCEEDED(hr) && !IsConverting()) {
+        resampledSource_.Reset();
+    } else if (SUCCEEDED(hr) && !resampledSource_.CanReuse(sink_.Format(), sink_.BufferFrames())) {
+        hr = resampledSource_.Configure(*source_, sourceFormat_, sink_.Format(),
+                                         sink_.BufferFrames());
+    }
+    if (FAILED(hr)) {
+        sink_.Close();
+        resampledSource_.Reset();
+    }
+    return hr;
+}
+
+HRESULT AudioCoreCoordinator::SwitchEndpoint(const std::wstring& endpoint, bool keepPaused) noexcept {
+    if (config_.sink.endpointId == endpoint) return S_FALSE;
+    if (gate_.Phase() == AudioCoreGatePhase::Capturing) {
+        config_.sink.endpointId = endpoint;
+        return S_FALSE;
+    }
+    if (!source_ || gate_.Phase() != AudioCoreGatePhase::Active) return S_FALSE;
+
+    // Keep the producer, its queue and the native suppression token intact.
+    // Close joins the old render thread before touching its conversion state.
+    const bool paused = keepPaused || sink_.State() == WasapiSinkState::Open;
+    sink_.Close();
+    config_.sink.endpointId = endpoint;
+    HRESULT hr = OpenSink();
+    if (SUCCEEDED(hr) && !paused) hr = sink_.Start(ActiveSource());
+    if (FAILED(hr)) {
+        sink_.Close();
+        outputGate_.Reset();
+        gate_.Fail(token_);
+    }
+    return hr;
 }
 
 HRESULT AudioCoreCoordinator::Start() noexcept {

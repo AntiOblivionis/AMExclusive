@@ -101,7 +101,7 @@ HRESULT ProbeOutputOverride(const Message& status, std::uint16_t bits, std::uint
     if (FAILED(hr)) return hr;
     ComPtr<IMMDevice> device;
     const bool active = status.state == RuntimeState::Active;
-    if (active && status.endpointId[0]) {
+    if (status.endpointId[0]) {
         if (status.endpointId[kEndpointIdChars - 1]) return E_INVALIDARG;
         hr = enumerator->GetDevice(status.endpointId, &device);
     } else {
@@ -132,6 +132,28 @@ HRESULT ProbeOutputOverride(const Message& status, std::uint16_t bits, std::uint
         }
     }
     return result;
+}
+
+bool ValidOutputDevice(const wchar_t* id) {
+    // Keep the opaque endpoint ID on a single INI line. Reject truncated IPC.
+    const auto size = wcsnlen_s(id, kEndpointIdChars);
+    return size < kEndpointIdChars && !wcspbrk(id, L"\r\n\"") &&
+        (!size || (id[0] != L' ' && id[size - 1] != L' '));
+}
+
+std::wstring ReadOutputDevice() {
+    wchar_t id[kEndpointIdChars + 1]{};
+    GetPrivateProfileStringW(L"mod", L"output_device", L"", id,
+        static_cast<DWORD>(std::size(id)), BrokerIniPath().c_str());
+    return ValidOutputDevice(id) ? id : L"";
+}
+
+bool WriteOutputDevice(const wchar_t* id) {
+    const auto path = BrokerIniPath();
+    if (!ValidOutputDevice(id) ||
+        !WritePrivateProfileStringW(L"mod", L"output_device", id, path.c_str())) return false;
+    (void)WritePrivateProfileStringW(nullptr, nullptr, nullptr, path.c_str());
+    return ReadOutputDevice() == id;
 }
 
 struct Client {
@@ -280,8 +302,8 @@ void ShowErrorDialogAsync(ErrorCategory error, HRESULT result,
                              : L"The playback device changed or is unavailable.";
             break;
         case ErrorCategory::EndpointUnavailable:
-            reason = chinese ? L"当前默认播放设备不可用。"
-                             : L"The current default playback device is unavailable.";
+            reason = chinese ? L"所选播放设备不可用。"
+                             : L"The selected playback device is unavailable.";
             break;
         case ErrorCategory::AudioServiceUnavailable:
             reason = chinese ? L"Windows 音频服务当前不可用。"
@@ -921,8 +943,8 @@ void HandleOutputOverride(const Message& incoming, HANDLE source) {
         const bool active = status.state == RuntimeState::Active;
         if (code && (active != (g_status.state == RuntimeState::Active) ||
             g_status.allowResampling != status.allowResampling ||
-            (active && (g_status.activeSampleRate != status.activeSampleRate ||
-                wcsncmp(g_status.endpointId, status.endpointId, kEndpointIdChars) != 0)))) {
+            wcsncmp(g_status.endpointId, status.endpointId, kEndpointIdChars) != 0 ||
+            (active && g_status.activeSampleRate != status.activeSampleRate))) {
             reply.hresult = HRESULT_FROM_WIN32(ERROR_RETRY);
         } else if (!WriteOutputOverride(bits, code)) {
             reply.hresult = HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
@@ -998,6 +1020,15 @@ void HandleMessage(const Message& incoming, HANDLE source) {
                         std::to_wstring(GetLastError()));
                 }
             }
+        } else if (incoming.type == MessageType::SetOutputDevice &&
+                   (incoming.role == Role::Ui || incoming.role == Role::Controller)) {
+            if (WriteOutputDevice(incoming.endpointId)) {
+                ++g_status.generation;
+                wcscpy_s(g_status.endpointId, incoming.endpointId);
+                Log(L"output device persisted");
+            } else {
+                Log(L"output device persistence failed");
+            }
         } else if (incoming.type == MessageType::SetAllowResampling &&
                    (incoming.role == Role::Ui || incoming.role == Role::Controller)) {
             if (incoming.allowResampling <= 1) {
@@ -1016,10 +1047,12 @@ void HandleMessage(const Message& incoming, HANDLE source) {
             const auto persistedIntent = g_status.enabledIntent;
             const auto persistedHardwareBufferMs = g_status.hardwareBufferMs;
             const auto persistedAllowResampling = g_status.allowResampling;
+            const std::wstring outputDevice = g_status.endpointId;
             const auto persistedOverrides = g_status.outputOverrides;
             g_status = incoming;
             g_status.minor = kProtocolMinor;
             g_status.outputOverrides = persistedOverrides;
+            wcscpy_s(g_status.endpointId, outputDevice.c_str());
             g_status.type = MessageType::StatusChanged;
             g_status.role = Role::Broker;
             g_status.generation = generation;
@@ -1040,10 +1073,12 @@ void HandleMessage(const Message& incoming, HANDLE source) {
             const auto persistedIntent = g_status.enabledIntent;
             const auto persistedHardwareBufferMs = g_status.hardwareBufferMs;
             const auto persistedAllowResampling = g_status.allowResampling;
+            const std::wstring outputDevice = g_status.endpointId;
             const auto persistedOverrides = g_status.outputOverrides;
             g_status = incoming;
             g_status.minor = kProtocolMinor;
             g_status.outputOverrides = persistedOverrides;
+            wcscpy_s(g_status.endpointId, outputDevice.c_str());
             g_status.type = MessageType::StatusChanged;
             g_status.role = Role::Broker;
             g_status.generation = generation;
@@ -1187,6 +1222,7 @@ int wmain() {
     GetPrivateProfileStringW(L"mod", L"mode", L"probe", savedMode,
         static_cast<DWORD>(std::size(savedMode)), BrokerIniPath().c_str());
     g_status.enabledIntent = _wcsicmp(savedMode, L"exclusive") == 0 ? 1 : 0;
+    wcscpy_s(g_status.endpointId, ReadOutputDevice().c_str());
     g_status.hardwareBufferMs = ReadHardwareBufferMs();
     g_status.allowResampling = ReadAllowResampling() ? 1 : 0;
     g_status.outputOverrides = {ReadOutputOverride(16), ReadOutputOverride(24)};

@@ -13,6 +13,7 @@
 #include "BoundedLog.h"
 #include "IpcProtocol.h"
 #include "IpcTransport.h"
+#include "OutputDevices.h"
 #include "AudioFormatPolicy.h"
 #include "LosslessQualityLock.h"
 #include "LosslessQualityPolicy.h"
@@ -4095,6 +4096,8 @@ DWORD WINAPI PipeClientLoop(void*) {
     using namespace ammod::ipc;
     const auto name = PipeName();
     if (name.empty()) return 1;
+    (void)CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    ammod::audio::OutputDevices devices;
     for (;;) {
         if (!WaitNamedPipeW(name.c_str(), 2000)) {
             Sleep(1000);
@@ -4132,7 +4135,14 @@ DWORD WINAPI PipeClientLoop(void*) {
         std::uint64_t lastStatusGeneration = 0;
 
         Message incoming{};
+        bool followDefault = false;
         while (g_ipcConnected.load()) {
+            if (followDefault && devices.Changed()) {
+                // Windows can briefly report no default between removal and
+                // promotion. Wait for the replacement notification in that gap.
+                auto id = devices.DefaultId();
+                if (!id.empty()) g_audioCoreRuntime.SetOutputDevice(std::move(id), true);
+            }
             OutboundAgentEvent outbound{};
             const bool hasOutbound = TakeOutboundAgentEvent(outbound);
             if (hasOutbound && !WriteMessage(pipe, outbound.message)) {
@@ -4162,6 +4172,14 @@ DWORD WINAPI PipeClientLoop(void*) {
                 g_audioCoreRuntime.SetHardwareBufferMilliseconds(hardwareBufferMs);
                 g_audioCoreRuntime.SetAllowResampling(incoming.allowResampling != 0);
                 g_audioCoreRuntime.SetOutputOverrides(incoming.outputOverrides);
+                incoming.endpointId[kEndpointIdChars - 1] = 0;
+                const bool useDefault = enabled && (incoming.minor < 4 || !incoming.endpointId[0]);
+                if (useDefault && !followDefault) {
+                    g_audioCoreRuntime.SetOutputDevice(devices.DefaultId(), true);
+                } else if (enabled && !useDefault) {
+                    g_audioCoreRuntime.SetOutputDevice(incoming.endpointId, false);
+                }
+                followDefault = useDefault;
                 g_ipcEnabled.store(enabled, std::memory_order_release);
                 if (!enabled) g_nativeP0Puller.DisableForUiOff();
                 g_audioCoreGate.SetUiEnabled(enabled);

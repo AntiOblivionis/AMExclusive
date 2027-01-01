@@ -244,6 +244,16 @@ void AudioCoreRuntime::SetOutputOverrides(audio::OutputOverrides overrides) noex
     outputOverrides_.store(overrides, std::memory_order_release);
 }
 
+void AudioCoreRuntime::SetOutputDevice(std::wstring endpoint, bool followDefault) noexcept {
+    if (abandoned_.load(std::memory_order_acquire)) return;
+    ControlScope lock(*this);
+    if (outputDevice_ == endpoint && followDefault_ == followDefault) return;
+    followDefault_ = followDefault;
+    defaultChangeDeadline_ = 0;
+    outputDevice_ = std::move(endpoint);
+    Wake();
+}
+
 void AudioCoreRuntime::OnTransportPlayPause(std::uint64_t revision) noexcept {
     if (!UiEnabled()) return;
     ControlScope lock(*this);
@@ -1162,7 +1172,7 @@ void AudioCoreRuntime::OnAudioUnitUninitialized(void* unit, std::uint64_t lastOb
     Wake();
 }
 
-void AudioCoreRuntime::OnNativeClientInitialized(void* client, const wchar_t* endpoint,
+void AudioCoreRuntime::OnNativeClientInitialized(void* client, const wchar_t*,
                                                   AUDCLNT_SHAREMODE, DWORD,
                                                   const WAVEFORMATEX*, HRESULT result) noexcept {
     if (!UiEnabled() || FAILED(result) || !client) return;
@@ -1171,7 +1181,6 @@ void AudioCoreRuntime::OnNativeClientInitialized(void* client, const wchar_t* en
     nativeClient_.store(client, std::memory_order_release);
     nativeInitialized_ = true;
     nativeStarted_ = false;
-    nativeEndpoint_ = endpoint ? endpoint : L"";
     Wake();
 }
 
@@ -1597,9 +1606,30 @@ DWORD AudioCoreRuntime::WorkerMain() noexcept {
         {
             ControlScope lock(*this);
             nextDiagnosticTelemetryTick_ = 0;
+            if (graphBound_ && !endOfStreamDrainPending_ && !coordinator_.EndOfStreamSubmitted() &&
+                coordinator_.EndpointId() != outputDevice_) {
+                const HRESULT switched = coordinator_.SwitchEndpoint(outputDevice_, userPauseIntent_);
+                if (FAILED(switched)) {
+                    uiEnabled_.store(false, std::memory_order_release);
+                    Emit(AudioCoreRuntimeEvent::Faulted, switched);
+                    RetireCaptureLocked(false);
+                    registry_.RetireAll();
+                    continue;
+                }
+                if (switched == S_OK) Emit(AudioCoreRuntimeEvent::Active, S_OK);
+            }
             if (graphBound_ && coordinator_.SinkState() == WasapiSinkState::Faulted) {
                 const auto sink = coordinator_.Sink().Stats();
                 HRESULT sinkError = sink.lastError;
+                // USB removal can fault WASAPI before Windows announces the
+                // replacement default. Give that notification a bounded window
+                // without blocking the control lock or retrying a pinned DAC.
+                if (followDefault_ && sinkError == AUDCLNT_E_DEVICE_INVALIDATED &&
+                    !endOfStreamDrainPending_ && !sink.endOfStreamSubmitted) {
+                    const auto now = GetTickCount64();
+                    if (!defaultChangeDeadline_) defaultChangeDeadline_ = now + 350;
+                    if (now < defaultChangeDeadline_) continue;
+                }
                 const bool terminalDrainTimedOut =
                     sinkError == ammod::audio::kEndpointDrainTimeout &&
                     coordinator_.Phase() == AudioCoreGatePhase::Active &&
@@ -1709,7 +1739,7 @@ void AudioCoreRuntime::Emit(AudioCoreRuntimeEvent event, HRESULT result) noexcep
     snapshot.outputFormat = coordinator_.OutputFormat();
     snapshot.sourceFormat = coordinator_.SourceFormat();
     if (event == AudioCoreRuntimeEvent::Active)
-        wcsncpy_s(snapshot.endpointId, nativeEndpoint_.c_str(), _TRUNCATE);
+        wcsncpy_s(snapshot.endpointId, coordinator_.EndpointId().c_str(), _TRUNCATE);
     snapshot.resampled = coordinator_.IsResampling();
     snapshot.reducingBitDepth = coordinator_.IsReducingBitDepth();
     snapshot.sourceMappingExact = coordinator_.IsSourceMappingExact();
@@ -1930,7 +1960,7 @@ void AudioCoreRuntime::TryBindGraphLocked() noexcept {
             PcmEncoding::SignedInteger, true,
             static_cast<std::uint16_t>(snapshot.registration.sourceBitDepth)};
     }
-    config.sink.endpointId = nativeEndpoint_;
+    config.sink.endpointId = outputDevice_;
     config.sink.periodFrames = PeriodFrames(format.sampleRate);
     config.sink.alignmentRetries = 3;
     config.sink.lifecycleContext = callbacks_.context;
@@ -2250,6 +2280,7 @@ void AudioCoreRuntime::TryBindPendingGraphLocked() noexcept {
 }
 
 void AudioCoreRuntime::RetireCaptureLocked(bool keepGraph, bool keepPendingCapture) noexcept {
+    defaultChangeDeadline_ = 0;
     resumePrebufferPending_ = false;
     resumeProducerPending_ = false;
     resumeProducerFrames_ = 0;

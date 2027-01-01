@@ -164,6 +164,7 @@ public:
     void SetHardwareBufferMilliseconds(std::uint32_t milliseconds) noexcept;
     void SetAllowResampling(bool enabled) noexcept;
     void SetOutputOverrides(audio::OutputOverrides overrides) noexcept;
+    void SetOutputDevice(std::wstring endpoint, bool followDefault) noexcept;
     bool UiEnabled() const noexcept { return uiEnabled_.load(std::memory_order_acquire); }
 
     // UI transport intents are control-plane only. They gate when the exact
@@ -460,7 +461,9 @@ private:
     std::uint64_t nextMediaGeneration_{1};
     std::atomic<std::uint64_t> boundMediaGeneration_{};
     std::uint32_t requiredPrebufferFrames_{};
-    std::wstring nativeEndpoint_;
+    std::wstring outputDevice_;
+    bool followDefault_{true};
+    ULONGLONG defaultChangeDeadline_{};
     ULONGLONG nextTelemetryTick_{};
     // Read-only classifier snapshots continue while the UI switch is Off.
     // This is deliberately separate from the Active telemetry tick so an
