@@ -978,8 +978,8 @@ std::vector<ammod::audio::OutputDevice> ListOutputDevices() {
 }
 
 std::wstring OutputDeviceHelp() {
-    return Localized(L"下次打开歌曲时生效。不会更改 Windows 默认设备。",
-                     L"Applies to the next song. The Windows default device stays unchanged.");
+    return Localized(L"切换歌曲或拖动播放进度条后生效。不会更改 Windows 默认设备。",
+                     L"Changes take effect when seeking or switching tracks. The Windows default device stays unchanged.");
 }
 
 struct OutputDevicePicker {
