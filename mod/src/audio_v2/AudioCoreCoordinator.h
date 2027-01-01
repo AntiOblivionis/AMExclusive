@@ -62,6 +62,7 @@ public:
     // one P0 block has been prebuffered. Native output is still not suppressed
     // until Start succeeds and CommitCutover runs.
     HRESULT OpenEndpoint() noexcept;
+    const std::wstring& EndpointId() const noexcept { return config_.sink.endpointId; }
     HRESULT Start() noexcept;
     void PauseEndpoint() noexcept;
     HRESULT ResumeEndpoint() noexcept;

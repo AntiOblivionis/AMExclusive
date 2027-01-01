@@ -5,6 +5,8 @@
 #include "UiPlaybackState.h"
 
 #include <windows.h>
+#include "OutputDevices.h"
+#include <optional>
 
 #ifdef GetCurrentTime
 #undef GetCurrentTime
@@ -48,6 +50,8 @@
 namespace {
 
 using namespace winrt;
+namespace Microsoft = winrt::Microsoft;
+namespace Windows = winrt::Windows;
 namespace Xaml = Microsoft::UI::Xaml;
 namespace Controls = Microsoft::UI::Xaml::Controls;
 namespace Primitives = Microsoft::UI::Xaml::Controls::Primitives;
@@ -165,11 +169,9 @@ struct Player : ObservableObject {
 HMODULE g_module{};
 std::filesystem::path g_logPath;
 std::mutex g_logMutex;
-std::mutex g_pipeMutex;
-std::mutex g_pipeWriteMutex;
+std::mutex g_pipeMutex; // Pipe lifetime, ordered writes and pending retries.
 std::mutex g_statusMutex;
 std::mutex g_uiTargetMutex;
-std::mutex g_transportMutex;
 HANDLE g_pipe{INVALID_HANDLE_VALUE};
 Message g_status{};
 struct OverrideAck {
@@ -178,18 +180,25 @@ struct OverrideAck {
     std::uint32_t rate{};
 };
 std::array<OverrideAck, 2> g_overrideAcks{}; // guarded by g_statusMutex
+using ammod::audio::OutputDevice;
+// Protected by g_statusMutex. An engaged empty string explicitly requests Windows default.
+std::vector<OutputDevice> g_devices;
+std::optional<std::wstring> g_requestedDevice;
+GUID g_deviceRequestId{};
+HRESULT g_deviceSaveResult{S_OK};
+ULONGLONG g_deviceSentAt{};
+std::uint64_t g_deviceRevision{1};
+std::uint64_t g_deviceListRevision{1};
 std::atomic<bool> g_connected{};
 std::atomic<bool> g_suppressToggle{};
 std::atomic<int> g_programmaticToggleValue{-1};
 std::atomic<int> g_pendingEnabled{-1};
-std::atomic<int> g_pendingHardwareBufferMs{-1};
 std::atomic<int> g_requestedHardwareBufferMs{-1};
-std::atomic<ULONGLONG> g_hardwareBufferAckDeadlineTick{};
+ULONGLONG g_hardwareBufferAckDeadlineTick{};
 std::atomic<bool> g_hardwareBufferInputDirty{};
 std::atomic<bool> g_hardwareBufferTextUpdating{};
-std::atomic<int> g_pendingAllowResampling{-1};
 std::atomic<int> g_requestedAllowResampling{-1};
-std::atomic<ULONGLONG> g_resamplingAckDeadlineTick{};
+ULONGLONG g_resamplingAckDeadlineTick{};
 std::atomic<bool> g_suppressResamplingToggle{};
 std::atomic<int> g_programmaticResamplingValue{-1};
 std::atomic<std::uint64_t> g_lastLoggedGeneration{UINT64_MAX};
@@ -215,6 +224,7 @@ winrt::weak_ref<Controls::ToggleSwitch> g_toggle;
 winrt::weak_ref<Controls::TextBox> g_hardwareBufferBox;
 winrt::weak_ref<Controls::ToggleSwitch> g_resamplingToggle;
 winrt::weak_ref<Controls::Border> g_outputFormatCard;
+winrt::weak_ref<Controls::ComboBox> g_deviceBox;
 Microsoft::UI::Dispatching::DispatcherQueue g_dispatcher{nullptr};
 Microsoft::UI::Dispatching::DispatcherQueueTimer g_statusRefreshTimer{nullptr};
 WindowObserverRef g_settingsWindow;
@@ -299,10 +309,11 @@ std::wstring ErrorText(ErrorCategory category) {
     case ErrorCategory::DeviceInUse:
         return Localized(L"当前播放设备正被其他程序占用",
                          L"The current playback device is in use by another app");
+    case ErrorCategory::EndpointUnavailable:
     case ErrorCategory::DeviceChanged:
     case ErrorCategory::DeviceInvalidated:
-        return Localized(L"默认播放设备已变化或不可用",
-                         L"The default playback device changed or is unavailable");
+        return Localized(L"所选播放设备已变化或不可用",
+                         L"The selected playback device changed or is unavailable");
     case ErrorCategory::AudioServiceUnavailable:
         return Localized(L"Windows 音频服务当前不可用",
                          L"The Windows Audio service is currently unavailable");
@@ -344,28 +355,50 @@ bool SendEnabled(bool enabled) {
     return true;
 }
 
+// Caller holds g_pipeMutex. Keep unconfirmed values for reconnect and retry.
+// A device choice, depth check or gesture must not pass an earlier setting.
+bool FlushOutputSettingsLocked() {
+    const auto now = GetTickCount64();
+    const auto send = [&](MessageType type, int value, ULONGLONG& retryAt) {
+        if (value < 0 || now < retryAt) return true;
+        auto message = NewMessage(type, Role::Ui);
+        message.uiPid = GetCurrentProcessId();
+        if (type == MessageType::SetHardwareBuffer)
+            message.hardwareBufferMs = static_cast<std::uint32_t>(value);
+        else
+            message.allowResampling = value ? 1 : 0;
+        if (!WriteMessage(g_pipe, message)) return false;
+        retryAt = now + 1000;
+        return true;
+    };
+    return send(MessageType::SetHardwareBuffer, g_requestedHardwareBufferMs.load(),
+                g_hardwareBufferAckDeadlineTick) &&
+           send(MessageType::SetAllowResampling, g_requestedAllowResampling.load(),
+                g_resamplingAckDeadlineTick);
+}
+
 bool SendHardwareBuffer(std::uint32_t milliseconds) {
-    // Keep the requested value across a transient Broker disconnect. The pipe
-    // thread sends it immediately when connected and retains it until the
-    // Broker echoes the value after verifying the INI write.
+    std::lock_guard lock(g_pipeMutex);
     g_requestedHardwareBufferMs.store(static_cast<int>(milliseconds));
-    g_pendingHardwareBufferMs.store(static_cast<int>(milliseconds));
-    g_hardwareBufferAckDeadlineTick.store(0);
+    g_hardwareBufferAckDeadlineTick = 0;
+    if (g_connected.load()) (void)FlushOutputSettingsLocked();
     return true;
 }
 
 void SendAllowResampling(bool enabled) {
+    std::lock_guard lock(g_pipeMutex);
     g_requestedAllowResampling.store(enabled ? 1 : 0);
-    g_pendingAllowResampling.store(enabled ? 1 : 0);
-    g_resamplingAckDeadlineTick.store(0);
+    g_resamplingAckDeadlineTick = 0;
+    if (g_connected.load()) (void)FlushOutputSettingsLocked();
 }
 
 bool TrySendConnectedMessage(const Message& message) {
-    if (!g_connected.load(std::memory_order_acquire)) return false;
-    std::lock_guard pipeLock(g_pipeMutex);
-    if (g_pipe == INVALID_HANDLE_VALUE) return false;
-    std::lock_guard writeLock(g_pipeWriteMutex);
-    return WriteMessage(g_pipe, message);
+    std::lock_guard lock(g_pipeMutex);
+    const bool transport = message.type == MessageType::TransportIntent;
+    if (g_connected.load() && (!transport || g_transportPending.empty()) &&
+        FlushOutputSettingsLocked() && WriteMessage(g_pipe, message)) return true;
+    if (transport) g_transportPending.push_back(message);
+    return false;
 }
 
 void QueueTransport(std::wstring_view action, std::uint64_t epoch = 0) {
@@ -378,10 +411,6 @@ void QueueTransport(std::wstring_view action, std::uint64_t epoch = 0) {
         Log(L"transport sent immediate action=" + std::wstring(action) +
             L" epoch=" + std::to_wstring(epoch));
         return;
-    }
-    {
-        std::lock_guard lock(g_transportMutex);
-        g_transportPending.push_back(message);
     }
     Log(L"transport queued fallback action=" + std::wstring(action) +
         L" epoch=" + std::to_wstring(epoch));
@@ -793,8 +822,8 @@ void ApplyStatus(const Controls::ToggleSwitch& toggle) {
                status.state == RuntimeState::WaitingForStream) {
         presentation = Localized(L"已开启 · 等待播放", L"Enabled · Waiting for playback");
     } else if (status.enabledIntent) {
-        presentation = Localized(L"正在启用当前默认播放设备…",
-                                 L"Enabling the current default playback device…");
+        presentation = Localized(L"正在启用所选播放设备…",
+                                 L"Enabling the selected playback device…");
     } else {
         presentation = ErrorText(status.error);
     }
@@ -825,19 +854,19 @@ void ApplyResamplingStatus(const Controls::ToggleSwitch& toggle) {
 }
 
 std::wstring OverrideHelp() {
-    return Localized(L"填写有效位数/容器位数（如 24/32），留空自动选择。下次打开歌曲时生效。",
-                     L"Enter valid bits/container bits (e.g. 24/32). Leave blank for automatic selection. Applies when the next song opens.");
+    return Localized(L"填写有效位数/容器位数（如 24/32），留空自动选择。下次建立独占播放链路时生效。",
+                     L"Enter valid bits/container bits (e.g. 24/32). Leave blank for automatic selection. Applies to the next exclusive playback session.");
 }
 
 std::wstring OverrideResultText(const OverrideAck& ack) {
     if (ack.result == S_OK)
-        return Localized(L"已保存，下次打开歌曲时生效。", L"Saved. Applies when the next song opens.");
+        return Localized(L"已保存，下次建立独占播放链路时生效。", L"Saved. Applies to the next exclusive playback session.");
     if (ack.result == AUDCLNT_E_UNSUPPORTED_FORMAT) {
         if (!ack.rate)
-            return Localized(L"未保存，当前设备不支持此独占输出格式。",
+            return Localized(L"未保存，所选设备不支持此独占输出格式。",
                              L"Not saved. This device does not support that exclusive format.");
         const auto rate = std::to_wstring(ack.rate);
-        return Localized(L"未保存，当前设备在 " + rate + L" Hz 下不支持此独占输出格式。",
+        return Localized(L"未保存，所选设备在 " + rate + L" Hz 下不支持此独占输出格式。",
                          L"Not saved. This device does not support that exclusive format at " + rate + L" Hz.");
     }
     if (ack.result == HRESULT_FROM_WIN32(ERROR_WRITE_FAULT))
@@ -846,8 +875,8 @@ std::wstring OverrideResultText(const OverrideAck& ack) {
         return Localized(L"播放状态已更改，请重新确认。", L"Playback changed. Please apply again.");
     if (ack.result == E_PENDING)
         return Localized(L"未收到保存确认，请重试。", L"Save not confirmed. Please try again.");
-    return Localized(L"未保存，无法检查当前播放设备，请重试。",
-                     L"Not saved. Could not check the current playback device. Please try again.");
+    return Localized(L"未保存，无法检查所选播放设备，请重试。",
+                     L"Not saved. Could not check the selected playback device. Please try again.");
 }
 
 struct OverrideEditor {
@@ -1343,7 +1372,7 @@ void RefreshUiWindow(const std::shared_ptr<UiWindowContext>& context) {
                             if (g_statusRefreshTimer) g_statusRefreshTimer.Stop();
                             g_statusRefreshTimer = nullptr;
                             g_toggle = {}; g_hardwareBufferBox = {};
-                            g_resamplingToggle = {}; g_outputFormatCard = {};
+                            g_resamplingToggle = {}; g_outputFormatCard = {}; g_deviceBox = {};
                             g_dispatcher = nullptr;
                             g_settingsWindow = {};
                         }
@@ -1368,7 +1397,7 @@ void RefreshUiWindow(const std::shared_ptr<UiWindowContext>& context) {
                 oldTimer = g_statusRefreshTimer;
                 g_statusRefreshTimer = nullptr;
                 g_toggle = {}; g_hardwareBufferBox = {};
-                g_resamplingToggle = {}; g_outputFormatCard = {};
+                g_resamplingToggle = {}; g_outputFormatCard = {}; g_deviceBox = {};
                 g_dispatcher = context->dispatcher;
             }
             g_settingsWindow = context->window;
@@ -1496,6 +1525,140 @@ void ScheduleUiDiscovery() {
     }
 }
 
+void RefreshOutputDevices(ammod::audio::OutputDevices& devices) {
+    auto items = devices.Poll();
+    if (!items) return;
+    std::erase_if(*items, [](const auto& device) { return device.id.size() >= kEndpointIdChars; });
+    std::lock_guard lock(g_statusMutex);
+    if (*items != g_devices) {
+        g_devices = std::move(*items);
+        g_deviceListRevision = ++g_deviceRevision;
+    }
+}
+
+// Caller holds g_statusMutex. Only the latest request can change the card.
+void FinishOutputDeviceLocked(HRESULT result) {
+    g_requestedDevice.reset();
+    g_deviceSaveResult = result;
+    ++g_deviceRevision;
+}
+
+void RequestOutputDevice(const std::wstring& id) {
+    auto message = NewMessage(MessageType::SetOutputDevice, Role::Ui);
+    message.uiPid = GetCurrentProcessId();
+    wcscpy_s(message.endpointId, id.c_str());
+    {
+        std::lock_guard lock(g_statusMutex);
+        if (SUCCEEDED(g_deviceSaveResult) && id == g_requestedDevice.value_or(g_status.endpointId)) return;
+        if (g_status.role == Role::Broker && g_status.minor < 4) {
+            FinishOutputDeviceLocked(HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED));
+            return;
+        }
+        g_requestedDevice = id;
+        g_deviceRequestId = message.requestId;
+        g_deviceSentAt = GetTickCount64();
+        g_deviceSaveResult = S_OK;
+        ++g_deviceRevision;
+    }
+    // Send before any subsequent gesture, but never hold a skip or seek for
+    // the reply. Apple may already be building the next graph by then.
+    if (!TrySendConnectedMessage(message)) {
+        std::lock_guard lock(g_statusMutex);
+        if (g_requestedDevice && IsEqualGUID(g_deviceRequestId, message.requestId))
+            FinishOutputDeviceLocked(HRESULT_FROM_WIN32(ERROR_NOT_CONNECTED));
+    }
+}
+
+std::wstring OutputDeviceDescription(HRESULT result) {
+    if (result == HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH))
+        return Localized(L"设备选择已保存，当前音频引擎版本不支持指定设备。请更新组件并重启 Apple Music。",
+                         L"Selection saved. This audio engine cannot select a device. Update the components and restart Apple Music.");
+    if (result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED))
+        return Localized(L"设备选择未保存，当前组件版本不支持指定设备。请更新组件并重启 Apple Music。",
+                         L"Selection not saved. Update the components and restart Apple Music to select a device.");
+    if (result == HRESULT_FROM_WIN32(ERROR_BROKEN_PIPE))
+        return Localized(L"设备选择已保存，尚未确认音频引擎收到设置。可重新选择以重试。",
+                         L"Selection saved. The audio engine has not confirmed it. Select the device again to retry.");
+    if (result == HRESULT_FROM_WIN32(ERROR_TIMEOUT))
+        return Localized(L"未能确认设备选择，请重新选择设备。", L"Could not confirm the output device. Select it again to retry.");
+    if (result == HRESULT_FROM_WIN32(ERROR_CANTWRITE))
+        return Localized(L"无法确认保存的输出设备，请检查设置文件。",
+                         L"Could not verify the saved output device. Check the settings file.");
+    if (FAILED(result))
+        return Localized(L"未能保存输出设备，已保留原设置。", L"Could not save the output device. Your previous selection was kept.");
+    return Localized(L"下次建立独占播放链路时生效，不影响当前播放。",
+                     L"Applies to the next exclusive playback session. Current playback is unchanged.");
+}
+
+void ApplyOutputDeviceStatus(const Controls::ComboBox& box) {
+    if (box.IsDropDownOpen()) return;
+    const auto shown = unbox_value_or<std::uint64_t>(box.Tag(), 0);
+    std::optional<std::vector<OutputDevice>> devices;
+    std::wstring selected;
+    HRESULT result{};
+    std::uint64_t revision{};
+    std::size_t availableItems{};
+    int index{};
+    {
+        std::lock_guard lock(g_statusMutex);
+        if (g_requestedDevice && GetTickCount64() - g_deviceSentAt >= 2500)
+            FinishOutputDeviceLocked(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
+        revision = g_deviceRevision;
+        if (shown == revision) return;
+        selected = g_requestedDevice.value_or(g_status.endpointId);
+        result = g_deviceSaveResult;
+        if (!selected.empty()) {
+            const auto it = std::find_if(g_devices.begin(), g_devices.end(),
+                [&](const auto& device) { return device.id == selected; });
+            index = it == g_devices.end() ? -1 : static_cast<int>(it - g_devices.begin()) + 1;
+        }
+        availableItems = 1 + g_devices.size(); // Include the Windows default.
+        if (shown < g_deviceListRevision) devices = g_devices;
+    }
+    const auto description = OutputDeviceDescription(result);
+    Automation::AutomationProperties::SetHelpText(box, description);
+    const auto labels = Automation::AutomationProperties::GetDescribedBy(box);
+    if (labels.Size()) {
+        if (auto label = labels.GetAt(0).try_as<Controls::TextBlock>()) label.Text(description);
+    }
+    // A null tag suppresses SelectionChanged during a programmatic update.
+    box.Tag(nullptr);
+    const auto items = box.Items();
+    const auto append = [&](const std::wstring& label, const std::wstring& id, bool available,
+                            bool showId = false) {
+        Controls::ComboBoxItem item;
+        item.Content(box_value(hstring(label)));
+        item.Tag(box_value(hstring(id)));
+        item.IsEnabled(available);
+        Controls::ToolTipService::SetToolTip(item, box_value(hstring(showId ? id : label)));
+        items.Append(item);
+    };
+    if (devices) {
+        items.Clear();
+        append(Localized(L"跟随 Windows 默认设备", L"Follow Windows default device"), {}, true);
+        for (const auto& device : *devices) {
+            // Number namesakes by endpoint ID, independent of enumeration order.
+            unsigned matches = 0, ordinal = 1;
+            for (const auto& other : *devices) {
+                if (other.name != device.name) continue;
+                ++matches;
+                if (other.id < device.id) ++ordinal;
+            }
+            const auto label = matches > 1
+                ? device.name + L" (" + std::to_wstring(ordinal) + L")" : device.name;
+            append(label, device.id, true, matches > 1);
+        }
+    } else if (items.Size() > availableItems) {
+        items.RemoveAtEnd(); // The previous selection was unavailable.
+    }
+    if (index < 0) {
+        index = static_cast<int>(items.Size());
+        append(Localized(L"所选设备不可用", L"Selected device unavailable"), selected, false);
+    }
+    box.SelectedIndex(index);
+    box.Tag(box_value(revision));
+}
+
 void RememberToggle(const Controls::ToggleSwitch& toggle) {
     std::lock_guard lock(g_uiTargetMutex);
     g_toggle = make_weak(toggle);
@@ -1514,6 +1677,7 @@ void RememberToggle(const Controls::ToggleSwitch& toggle) {
                 winrt::weak_ref<Controls::TextBox> hardwareBuffer;
                 winrt::weak_ref<Controls::ToggleSwitch> resampling;
                 winrt::weak_ref<Controls::Border> outputFormat;
+                winrt::weak_ref<Controls::ComboBox> deviceBox;
                 {
                     std::lock_guard targetLock(g_uiTargetMutex);
                     if (!g_dispatcher || !g_dispatcher.HasThreadAccess()) return;
@@ -1521,12 +1685,14 @@ void RememberToggle(const Controls::ToggleSwitch& toggle) {
                     hardwareBuffer = g_hardwareBufferBox;
                     resampling = g_resamplingToggle;
                     outputFormat = g_outputFormatCard;
+                    deviceBox = g_deviceBox;
                 }
                 if (auto control = target.get()) ApplyStatus(control);
                 if (auto input = hardwareBuffer.get()) ApplyHardwareBufferStatus(input);
                 RefreshOutputOverrides();
                 if (auto control = resampling.get()) ApplyResamplingStatus(control);
                 if (auto card = outputFormat.get()) ApplyOutputFormatStatus(card);
+                if (auto box = deviceBox.get()) ApplyOutputDeviceStatus(box);
             } catch (const winrt::hresult_error& error) {
                 // The Apply* helpers raise their suppress flags first and
                 // lower them last; a throw in between would leave user
@@ -1868,15 +2034,11 @@ Controls::Border CreateInputCard(const Controls::Border& card, const wchar_t* na
     return CreateSettingsCard(card, name, content);
 }
 
-Controls::Border CreateOutputOverrideCard(const Controls::Border& card,
-    const std::vector<Controls::TextBlock>& nativeText, std::uint16_t bits) {
-    const auto name = std::to_wstring(bits) +
-        Localized(L"bit 歌曲输出位深覆写", L"-bit song output depth override");
+Controls::StackPanel CreateCardLabels(const std::vector<Controls::TextBlock>& nativeText,
+                                      const std::wstring& name, const Controls::TextBlock& description) {
     Controls::TextBlock title;
     title.Text(name);
     title.TextWrapping(Xaml::TextWrapping::Wrap);
-    Controls::TextBlock description;
-    description.Text(OverrideHelp());
     description.TextWrapping(Xaml::TextWrapping::Wrap);
     if (!nativeText.empty()) title.Style(nativeText[0].Style());
     if (nativeText.size() > 1) description.Style(nativeText[1].Style());
@@ -1884,6 +2046,30 @@ Controls::Border CreateOutputOverrideCard(const Controls::Border& card,
     labels.VerticalAlignment(Xaml::VerticalAlignment::Center);
     labels.Children().Append(title);
     labels.Children().Append(description);
+    return labels;
+}
+
+Controls::Grid CreateOptionGrid(const Controls::StackPanel& labels, const Xaml::FrameworkElement& control,
+                                const Controls::ColumnDefinition& controlColumn) {
+    Controls::Grid content;
+    Controls::ColumnDefinition left;
+    left.Width(Xaml::GridLength{1, Xaml::GridUnitType::Star});
+    content.ColumnDefinitions().Append(left);
+    content.ColumnDefinitions().Append(controlColumn);
+    labels.Margin(Xaml::Thickness{0, 0, 16, 0});
+    content.Children().Append(labels);
+    Controls::Grid::SetColumn(control, 1);
+    content.Children().Append(control);
+    return content;
+}
+
+Controls::Border CreateOutputOverrideCard(const Controls::Border& card,
+    const std::vector<Controls::TextBlock>& nativeText, std::uint16_t bits) {
+    const auto name = std::to_wstring(bits) +
+        Localized(L"bit 歌曲输出位深覆写", L"-bit song output depth override");
+    Controls::TextBlock description;
+    description.Text(OverrideHelp());
+    auto labels = CreateCardLabels(nativeText, name, description);
 
     Controls::TextBox input;
     input.Name(bits == 16 ? L"AMExclusiveOverride16Input" : L"AMExclusiveOverride24Input");
@@ -1926,32 +2112,71 @@ Controls::Border CreateOutputOverrideCard(const Controls::Border& card,
                            labels, input, apply);
 }
 
+std::pair<Controls::Border, Controls::ComboBox> CreateOutputDeviceCard(
+    const Controls::Border& card, const std::vector<Controls::TextBlock>& nativeText) {
+    const auto name = Localized(L"输出设备", L"Output device");
+    Controls::TextBlock description;
+    description.Name(L"AMExclusiveOutputDeviceDescription");
+    auto labels = CreateCardLabels(nativeText, name, description);
+
+    Controls::ComboBox box;
+    box.Name(L"AMExclusiveOutputDevice");
+    box.VerticalAlignment(Xaml::VerticalAlignment::Center);
+    box.HorizontalAlignment(Xaml::HorizontalAlignment::Stretch);
+    box.MaxHeight(36);
+    Automation::AutomationProperties::SetName(box, name);
+    Automation::AutomationProperties::GetDescribedBy(box).Append(description);
+    ApplyOutputDeviceStatus(box);
+    box.DropDownOpened([](auto&& sender, auto&&) {
+        try {
+            {
+                std::lock_guard lock(g_statusMutex);
+                if (g_deviceSaveResult != HRESULT_FROM_WIN32(ERROR_TIMEOUT) &&
+                    g_deviceSaveResult != HRESULT_FROM_WIN32(ERROR_BROKEN_PIPE)) return;
+                // Selecting the same row normally raises no SelectionChanged.
+                // If the user cancels, the next refresh restores the saved row.
+                ++g_deviceRevision;
+            }
+            sender.template as<Controls::ComboBox>().SelectedIndex(-1);
+        } catch (...) {
+            Log(L"output device retry unavailable");
+        }
+    });
+    box.SelectionChanged([](auto&& sender, auto&&) {
+        try {
+            auto control = sender.template as<Controls::ComboBox>();
+            if (!control.Tag() || control.SelectedIndex() < 0) return;
+            auto item = control.SelectedItem().template try_as<Controls::ComboBoxItem>();
+            if (!item || !item.IsEnabled()) return;
+            RequestOutputDevice(std::wstring(unbox_value<hstring>(item.Tag())));
+        } catch (...) {
+            Log(L"output device selection failed");
+        }
+    });
+    Controls::ColumnDefinition right;
+    right.Width(Xaml::GridLength{1.2, Xaml::GridUnitType::Star});
+    right.MaxWidth(340);
+    auto content = CreateOptionGrid(labels, box, right);
+    return {CreateSettingsCard(card, L"AMExclusiveOutputDeviceCard", content), box};
+}
+
 std::pair<Controls::Border, Controls::ToggleSwitch> CreateResamplingCard(
     const Controls::Border& card, const Controls::ToggleSwitch& toggle,
     const std::vector<Controls::TextBlock>& nativeText) {
-    Controls::TextBlock resamplingTitle;
-    resamplingTitle.Text(Localized(
-        L"设备不支持原规格时允许兼容格式转换", L"Allow compatible format conversion for unsupported formats"));
-    resamplingTitle.TextWrapping(Xaml::TextWrapping::Wrap);
+    const auto name = Localized(
+        L"设备不支持原规格时允许兼容格式转换", L"Allow compatible format conversion for unsupported formats");
     Controls::TextBlock resamplingDescription;
     resamplingDescription.Text(Localized(
-        L"优先保留原始规格；按设备支持情况升／降采样、转换位深或使用浮点格式，保持独占输出与音质锁定。降低位深使用抖动处理。下次打开歌曲时生效；关闭时要求 bit-perfect 格式。",
-        L"Prefer the original format; allow up/downsampling, bit-depth conversion or float output as needed. Keeps exclusive output and quality lock, with dither for bit-depth reduction. Applies when the next song opens; off requires a bit-perfect format."));
-    resamplingDescription.TextWrapping(Xaml::TextWrapping::Wrap);
+        L"优先保留原始规格；按设备支持情况升／降采样、转换位深或使用浮点格式，保持独占输出与音质锁定。降低位深使用抖动处理。下次建立独占播放链路时生效；关闭时要求 bit-perfect 格式。",
+        L"Prefer the original format; allow up/downsampling, bit-depth conversion or float output as needed. Keeps exclusive output and quality lock, with dither for bit-depth reduction. Applies to the next exclusive playback session; off requires a bit-perfect format."));
+    auto labels = CreateCardLabels(nativeText, name, resamplingDescription);
     Controls::TextBlock resamplingStatus;
     resamplingStatus.Name(L"AMExclusiveResamplingStatus");
     resamplingStatus.TextWrapping(Xaml::TextWrapping::Wrap);
     resamplingStatus.Visibility(Xaml::Visibility::Collapsed);
-    if (!nativeText.empty()) resamplingTitle.Style(nativeText[0].Style());
-    if (nativeText.size() > 1) resamplingDescription.Style(nativeText[1].Style());
     if (nativeText.size() > 1) resamplingStatus.Style(nativeText[1].Style());
+    labels.Children().Append(resamplingStatus);
 
-    Controls::StackPanel resamplingLabels;
-    resamplingLabels.VerticalAlignment(Xaml::VerticalAlignment::Center);
-    resamplingLabels.Margin(Xaml::Thickness{0, 0, 16, 0});
-    resamplingLabels.Children().Append(resamplingTitle);
-    resamplingLabels.Children().Append(resamplingDescription);
-    resamplingLabels.Children().Append(resamplingStatus);
     Controls::ToggleSwitch resamplingToggle;
     resamplingToggle.Name(L"AMExclusiveResamplingToggle");
     resamplingToggle.Header(nullptr);
@@ -1962,7 +2187,7 @@ std::pair<Controls::Border, Controls::ToggleSwitch> CreateResamplingCard(
     resamplingToggle.Padding(toggle.Padding());
     resamplingToggle.MinWidth(toggle.MinWidth());
     resamplingToggle.VerticalAlignment(Xaml::VerticalAlignment::Center);
-    Automation::AutomationProperties::SetName(resamplingToggle, resamplingTitle.Text());
+    Automation::AutomationProperties::SetName(resamplingToggle, name);
     Automation::AutomationProperties::SetHelpText(resamplingToggle, resamplingDescription.Text());
     resamplingToggle.Toggled([](auto&& sender, auto&&) {
         try {
@@ -1983,17 +2208,10 @@ std::pair<Controls::Border, Controls::ToggleSwitch> CreateResamplingCard(
         }
     });
 
-    Controls::ColumnDefinition resamplingLabelColumn;
-    resamplingLabelColumn.Width(Xaml::GridLength{1.0, Xaml::GridUnitType::Star});
-    Controls::ColumnDefinition resamplingToggleColumn;
-    resamplingToggleColumn.Width(Xaml::GridLength{1.0, Xaml::GridUnitType::Auto});
-    Controls::Grid resamplingContent;
-    resamplingContent.ColumnDefinitions().Append(resamplingLabelColumn);
-    resamplingContent.ColumnDefinitions().Append(resamplingToggleColumn);
-    resamplingContent.Children().Append(resamplingLabels);
-    Controls::Grid::SetColumn(resamplingToggle, 1);
-    resamplingContent.Children().Append(resamplingToggle);
-    auto resamplingCard = CreateSettingsCard(card, L"AMExclusiveResamplingCard", resamplingContent);
+    Controls::ColumnDefinition right;
+    right.Width(Xaml::GridLength{1, Xaml::GridUnitType::Auto});
+    auto content = CreateOptionGrid(labels, resamplingToggle, right);
+    auto resamplingCard = CreateSettingsCard(card, L"AMExclusiveResamplingCard", content);
     return {resamplingCard, resamplingToggle};
 }
 
@@ -2231,6 +2449,12 @@ bool AttachOrRefreshToggle(const Xaml::DependencyObject& page) {
                 ApplyStatus(toggle);
                 ++complete;
             }
+            if (auto box = FindByName(page, L"AMExclusiveOutputDevice").try_as<Controls::ComboBox>()) {
+                ApplyOutputDeviceStatus(box);
+                std::lock_guard lock(g_uiTargetMutex);
+                g_deviceBox = make_weak(box);
+                ++complete;
+            }
             if (auto input = FindByName(page, L"AMExclusiveHardwareBufferInput")
                                  .try_as<Controls::TextBox>()) {
                 RememberHardwareBufferBox(input);
@@ -2249,7 +2473,7 @@ bool AttachOrRefreshToggle(const Xaml::DependencyObject& page) {
                 ApplyOutputFormatStatus(formatCard);
                 ++complete;
             }
-            return complete == 4;
+            return complete == 5;
         }
 
         Controls::StackPanel target{nullptr};
@@ -2288,8 +2512,8 @@ bool AttachOrRefreshToggle(const Xaml::DependencyObject& page) {
             toggle, Localized(L"独占模式", L"Exclusive mode"));
         Automation::AutomationProperties::SetHelpText(
             toggle,
-            Localized(L"尝试在当前默认播放设备上启用 WASAPI 独占输出",
-                      L"Try to use WASAPI exclusive output on the current default playback device"));
+            Localized(L"尝试在所选播放设备上启用 WASAPI 独占输出",
+                      L"Try to use WASAPI exclusive output on the selected playback device"));
         toggle.Toggled([](winrt::Windows::Foundation::IInspectable const& sender,
                           Xaml::RoutedEventArgs const&) {
           try {
@@ -2339,8 +2563,8 @@ bool AttachOrRefreshToggle(const Xaml::DependencyObject& page) {
         title.Text(Localized(L"独占模式", L"Exclusive mode"));
         Controls::TextBlock description;
         description.Text(Localized(
-            L"对当前默认播放设备使用 WASAPI 独占输出。",
-            L"Use WASAPI exclusive output on the current default playback device."));
+            L"对所选播放设备使用 WASAPI 独占输出。",
+            L"Use WASAPI exclusive output on the selected playback device."));
         description.TextWrapping(Xaml::TextWrapping::Wrap);
         Controls::TextBlock statusText;
         statusText.Name(L"AMExclusiveModeStatus");
@@ -2493,20 +2717,11 @@ bool AttachOrRefreshToggle(const Xaml::DependencyObject& page) {
             });
         }
 
-        Controls::TextBlock bufferTitle;
-        bufferTitle.Text(Localized(L"硬件缓冲区", L"Hardware buffer"));
         Controls::TextBlock bufferDescription;
         bufferDescription.Text(Localized(
-            L"设置 WASAPI 独占输出的硬件缓冲时长（毫秒）。",
-            L"Set the WASAPI exclusive hardware buffer duration in milliseconds."));
-        bufferDescription.TextWrapping(Xaml::TextWrapping::Wrap);
-        if (!nativeText.empty()) bufferTitle.Style(nativeText[0].Style());
-        if (nativeText.size() > 1) bufferDescription.Style(nativeText[1].Style());
-
-        Controls::StackPanel bufferLabels;
-        bufferLabels.VerticalAlignment(Xaml::VerticalAlignment::Center);
-        bufferLabels.Children().Append(bufferTitle);
-        bufferLabels.Children().Append(bufferDescription);
+            L"设置硬件缓冲时长（毫秒）。下次建立独占播放链路时生效。",
+            L"Set the hardware buffer duration in milliseconds for the next exclusive playback session."));
+        auto bufferLabels = CreateCardLabels(nativeText, Localized(L"硬件缓冲区", L"Hardware buffer"), bufferDescription);
 
         Controls::TextBox bufferInput;
         bufferInput.Name(L"AMExclusiveHardwareBufferInput");
@@ -2545,6 +2760,7 @@ bool AttachOrRefreshToggle(const Xaml::DependencyObject& page) {
                                           bufferLabels, bufferInput, bufferApply);
         auto override16 = CreateOutputOverrideCard(card, nativeText, 16);
         auto override24 = CreateOutputOverrideCard(card, nativeText, 24);
+        auto [deviceCard, deviceBox] = CreateOutputDeviceCard(card, nativeText);
         auto [resamplingCard, resamplingToggle] = CreateResamplingCard(card, toggle, nativeText);
         auto formatCard = CreateOutputFormatCard(card, nativeText);
         auto brandCard = CreateBrandCard(formatCard);
@@ -2552,7 +2768,7 @@ bool AttachOrRefreshToggle(const Xaml::DependencyObject& page) {
         card.Margin({0, 24, 0, 0});
         // Construct all cards before publishing any. If an append fails, only
         // remove this batch, so the next readiness callback can retry cleanly.
-        const Xaml::UIElement cards[]{card, bufferCard, override16, override24, resamplingCard, formatCard};
+        const Xaml::UIElement cards[]{card, deviceCard, bufferCard, override16, override24, resamplingCard, formatCard};
         auto children = target.Children();
         try {
             for (const auto& item : cards) children.Append(item);
@@ -2568,6 +2784,10 @@ bool AttachOrRefreshToggle(const Xaml::DependencyObject& page) {
         }
 
         RememberToggle(toggle);
+        {
+            std::lock_guard lock(g_uiTargetMutex);
+            g_deviceBox = make_weak(deviceBox);
+        }
         RememberHardwareBufferBox(bufferInput);
         RememberResamplingToggle(resamplingToggle);
         RememberOutputFormatCard(formatCard);
@@ -2575,6 +2795,7 @@ bool AttachOrRefreshToggle(const Xaml::DependencyObject& page) {
         ApplyHardwareBufferStatus(bufferInput);
         ApplyResamplingStatus(resamplingToggle);
         Log(L"Exclusive mode settings card attached to PlaybackSettingsPage");
+        Log(L"Output device settings card attached to PlaybackSettingsPage");
         Log(L"Hardware buffer settings card attached to PlaybackSettingsPage");
         Log(L"Output depth override cards attached to PlaybackSettingsPage");
         Log(L"Resampling settings card attached to PlaybackSettingsPage");
@@ -2609,6 +2830,9 @@ bool StartBrokerIfNeeded() {
 }
 
 DWORD WINAPI PipeThread(void*) {
+    (void)CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    ammod::audio::OutputDevices devices;
+    RefreshOutputDevices(devices);
     const auto name = PipeName();
     for (;;) {
         if (!StartBrokerIfNeeded()) {
@@ -2621,7 +2845,8 @@ DWORD WINAPI PipeThread(void*) {
             Sleep(1000);
             continue;
         }
-        DWORD mode = PIPE_READMODE_MESSAGE;
+        // Settings are sent from the UI thread. Never wait for space in the Broker pipe.
+        DWORD mode = PIPE_READMODE_MESSAGE | PIPE_NOWAIT;
         if (!SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr)) {
             CloseHandle(pipe);
             Sleep(1000);
@@ -2637,6 +2862,7 @@ DWORD WINAPI PipeThread(void*) {
                 CloseHandle(pipe);
                 continue;
             }
+            g_hardwareBufferAckDeadlineTick = g_resamplingAckDeadlineTick = 0;
             g_connected.store(true);
         }
         Log(L"UI broker IPC connected");
@@ -2645,112 +2871,40 @@ DWORD WINAPI PipeThread(void*) {
         // can arrive after a newer one. Broker generations only ever increase
         // within one broker lifetime; the counter resets per connection.
         std::uint64_t lastStatusGeneration = 0;
-        if (const int requested = g_requestedHardwareBufferMs.load(); requested >= 0) {
-            g_pendingHardwareBufferMs.store(requested);
-            g_hardwareBufferAckDeadlineTick.store(0);
-        }
-        if (const int requested = g_requestedAllowResampling.load(); requested >= 0) {
-            g_pendingAllowResampling.store(requested);
-            g_resamplingAckDeadlineTick.store(0);
-        }
         Message incoming{};
         for (;;) {
-            Message transport{};
-            bool hasTransport{};
+            RefreshOutputDevices(devices);
             {
-                std::lock_guard lock(g_transportMutex);
+                std::lock_guard lock(g_pipeMutex);
+                if (!FlushOutputSettingsLocked()) break;
                 if (!g_transportPending.empty()) {
-                    transport = g_transportPending.front();
+                    if (!WriteMessage(pipe, g_transportPending.front())) break;
                     g_transportPending.pop_front();
-                    hasTransport = true;
                 }
-            }
-            if (hasTransport) {
-                bool written{};
-                {
-                    std::lock_guard writeLock(g_pipeWriteMutex);
-                    written = WriteMessage(pipe, transport);
+                const int pending = g_pendingEnabled.exchange(-1);
+                if (pending >= 0) {
+                    auto message = NewMessage(MessageType::SetEnabled, Role::Ui);
+                    message.uiPid = GetCurrentProcessId();
+                    message.enabledIntent = pending ? 1 : 0;
+                    if (!WriteMessage(pipe, message)) {
+                        int empty = -1;
+                        g_pendingEnabled.compare_exchange_strong(empty, pending);
+                        break;
+                    }
                 }
-                if (!written) {
-                    std::lock_guard lock(g_transportMutex);
-                    g_transportPending.push_front(transport);
-                    break;
-                }
-            }
-
-            const int pending = g_pendingEnabled.exchange(-1);
-            if (pending >= 0) {
-                auto message = NewMessage(MessageType::SetEnabled, Role::Ui);
-                message.uiPid = GetCurrentProcessId();
-                message.enabledIntent = pending ? 1 : 0;
-                bool written{};
-                {
-                    std::lock_guard writeLock(g_pipeWriteMutex);
-                    written = WriteMessage(pipe, message);
-                }
-                if (!written) {
-                    g_pendingEnabled.store(pending);
-                    break;
-                }
-            }
-            const int pendingHardwareBufferMs = g_pendingHardwareBufferMs.exchange(-1);
-            if (pendingHardwareBufferMs >= 0) {
-                auto message = NewMessage(MessageType::SetHardwareBuffer, Role::Ui);
-                message.uiPid = GetCurrentProcessId();
-                message.hardwareBufferMs =
-                    static_cast<std::uint32_t>(pendingHardwareBufferMs);
-                bool written{};
-                {
-                    std::lock_guard writeLock(g_pipeWriteMutex);
-                    written = WriteMessage(pipe, message);
-                }
-                if (!written) {
-                    g_pendingHardwareBufferMs.store(pendingHardwareBufferMs);
-                    break;
-                }
-                g_hardwareBufferAckDeadlineTick.store(GetTickCount64() + 1000);
-            }
-            const int pendingAllowResampling = g_pendingAllowResampling.exchange(-1);
-            if (pendingAllowResampling >= 0) {
-                auto message = NewMessage(MessageType::SetAllowResampling, Role::Ui);
-                message.uiPid = GetCurrentProcessId();
-                message.allowResampling = pendingAllowResampling ? 1 : 0;
-                bool written{};
-                {
-                    std::lock_guard writeLock(g_pipeWriteMutex);
-                    written = WriteMessage(pipe, message);
-                }
-                if (!written) {
-                    g_pendingAllowResampling.store(pendingAllowResampling);
-                    break;
-                }
-                g_resamplingAckDeadlineTick.store(GetTickCount64() + 1000);
             }
             if (!ReadMessageTimeout(pipe, incoming, 100)) {
-                if (GetLastError() == ERROR_TIMEOUT) {
-                    const int requested = g_requestedHardwareBufferMs.load();
-                    const auto deadline = g_hardwareBufferAckDeadlineTick.load();
-                    if (requested >= 0 && deadline != 0 && GetTickCount64() >= deadline) {
-                        int empty = -1;
-                        if (g_pendingHardwareBufferMs.compare_exchange_strong(empty, requested)) {
-                            g_hardwareBufferAckDeadlineTick.store(0);
-                            Log(L"hardware buffer confirmation timed out; retry queued milliseconds=" +
-                                std::to_wstring(requested));
-                        }
-                    }
-                    const int resamplingRequested = g_requestedAllowResampling.load();
-                    const auto resamplingDeadline = g_resamplingAckDeadlineTick.load();
-                    if (resamplingRequested >= 0 && resamplingDeadline != 0 &&
-                        GetTickCount64() >= resamplingDeadline) {
-                        int empty = -1;
-                        if (g_pendingAllowResampling.compare_exchange_strong(empty, resamplingRequested)) {
-                            g_resamplingAckDeadlineTick.store(0);
-                            Log(L"resampling confirmation timed out; retry queued");
-                        }
-                    }
-                    continue;
-                }
+                if (GetLastError() == ERROR_TIMEOUT) continue;
                 break;
+            }
+            if (incoming.type == MessageType::OutputDeviceResult && incoming.role == Role::Broker) {
+                std::lock_guard lock(g_statusMutex);
+                // A timeout changes the hint, not the identity of the last
+                // request. A retry replaces the GUID and fences out old replies.
+                if ((g_requestedDevice || g_deviceSaveResult == HRESULT_FROM_WIN32(ERROR_TIMEOUT)) &&
+                    IsEqualGUID(g_deviceRequestId, incoming.requestId))
+                    FinishOutputDeviceLocked(incoming.hresult);
+                continue;
             }
             if (incoming.type == MessageType::OutputOverrideResult && incoming.role == Role::Broker) {
                 std::lock_guard lock(g_statusMutex);
@@ -2774,24 +2928,28 @@ DWORD WINAPI PipeThread(void*) {
                 {
                     std::lock_guard lock(g_statusMutex);
                     resyncPlayback = !IsEqualGUID(g_status.requestId, incoming.requestId);
+                    if (incoming.minor < 4) incoming.endpointId[0] = 0;
+                    incoming.endpointId[kEndpointIdChars - 1] = 0;
+                    if (incoming.minor == 4 && g_requestedDevice && *g_requestedDevice == incoming.endpointId)
+                        FinishOutputDeviceLocked(S_OK);
+                    if (!g_requestedDevice && wcscmp(g_status.endpointId, incoming.endpointId) != 0)
+                        ++g_deviceRevision;
                     g_status = incoming;
                 }
                 if (resyncPlayback) SchedulePlaybackStateSync();
-                const int requested = g_requestedHardwareBufferMs.load();
-                if (requested >= 0 &&
-                    incoming.hardwareBufferMs == static_cast<std::uint32_t>(requested)) {
-                    g_requestedHardwareBufferMs.store(-1);
-                    g_hardwareBufferAckDeadlineTick.store(0);
-                    g_hardwareBufferInputDirty.store(false);
-                    Log(L"hardware buffer confirmed milliseconds=" +
-                        std::to_wstring(requested));
-                }
-                const int resamplingRequested = g_requestedAllowResampling.load();
-                if (resamplingRequested >= 0 && incoming.allowResampling == resamplingRequested) {
-                    g_requestedAllowResampling.store(-1);
-                    g_resamplingAckDeadlineTick.store(0);
-                    Log(L"resampling setting confirmed enabled=" +
-                        std::to_wstring(resamplingRequested));
+                {
+                    std::lock_guard lock(g_pipeMutex);
+                    if (g_hardwareBufferAckDeadlineTick &&
+                        g_requestedHardwareBufferMs.load() == static_cast<int>(incoming.hardwareBufferMs)) {
+                        g_requestedHardwareBufferMs.store(-1);
+                        g_hardwareBufferAckDeadlineTick = 0;
+                        g_hardwareBufferInputDirty.store(false);
+                    }
+                    if (g_resamplingAckDeadlineTick &&
+                        g_requestedAllowResampling.load() == incoming.allowResampling) {
+                        g_requestedAllowResampling.store(-1);
+                        g_resamplingAckDeadlineTick = 0;
+                    }
                 }
                 ScheduleStatusRefresh();
             } else if (incoming.type == MessageType::Goodbye) {

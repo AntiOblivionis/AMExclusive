@@ -4157,11 +4157,12 @@ DWORD WINAPI PipeClientLoop(void*) {
                 lastStatusGeneration = incoming.generation;
                 AcceptBrokerEventContext(incoming);
                 const bool enabled = incoming.enabledIntent != 0;
-                const auto hardwareBufferMs = incoming.hardwareBufferMs
-                    ? incoming.hardwareBufferMs : 20u;
-                g_audioCoreRuntime.SetHardwareBufferMilliseconds(hardwareBufferMs);
-                g_audioCoreRuntime.SetAllowResampling(incoming.allowResampling != 0);
-                g_audioCoreRuntime.SetOutputOverrides(incoming.outputOverrides);
+                // 2.3 and earlier reported Apple's active endpoint in this field.
+                incoming.endpointId[kEndpointIdChars - 1] = 0;
+                const auto hardwareBufferMs = incoming.hardwareBufferMs ? incoming.hardwareBufferMs : 20u;
+                g_audioCoreRuntime.SetOutputSettings({
+                    hardwareBufferMs, incoming.allowResampling != 0, incoming.outputOverrides,
+                    incoming.minor >= 4 ? incoming.endpointId : L""});
                 g_ipcEnabled.store(enabled, std::memory_order_release);
                 if (!enabled) g_nativeP0Puller.DisableForUiOff();
                 g_audioCoreGate.SetUiEnabled(enabled);
@@ -4171,6 +4172,12 @@ DWORD WINAPI PipeClientLoop(void*) {
                     std::to_wstring(static_cast<unsigned>(incoming.state)) +
                     L" hardwareBufferMs=" + std::to_wstring(hardwareBufferMs) +
                     L" allowResampling=" + std::to_wstring(incoming.allowResampling));
+            } else if (incoming.type == MessageType::OutputDeviceResult && incoming.role == Role::Broker) {
+                // Acknowledge staging only. The current graph keeps its settings.
+                if (lastStatusGeneration < incoming.generation) continue;
+                incoming.role = Role::Agent;
+                incoming.senderPid = GetCurrentProcessId();
+                if (!WriteMessage(pipe, incoming)) break;
             } else if (incoming.type == MessageType::TransportIntent) {
                 if (wcscmp(incoming.detail, L"play_pause") == 0) {
                     g_audioCoreRuntime.OnTransportPlayPause(incoming.generation);

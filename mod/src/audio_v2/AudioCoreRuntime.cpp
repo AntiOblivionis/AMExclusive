@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace ammod::audio_v2 {
 namespace {
@@ -226,22 +227,11 @@ void AudioCoreRuntime::SetUiEnabled(bool enabled) noexcept {
     Emit(AudioCoreRuntimeEvent::Disabled, S_OK);
 }
 
-void AudioCoreRuntime::SetHardwareBufferMilliseconds(std::uint32_t milliseconds) noexcept {
-    if (milliseconds < 1 || milliseconds > 100) return;
-    // Match the exclusive-enable lifecycle: persist/arm the new value now, but
-    // never disturb the current song's tap, queue, converter or endpoint. The
-    // next naturally created sink reads this value through PeriodFrames().
-    hardwareBufferMs_.store(milliseconds, std::memory_order_release);
-}
-
-void AudioCoreRuntime::SetAllowResampling(bool enabled) noexcept {
-    // Applied when the next generation is bound; never replace a live stream.
-    allowResampling_.store(enabled, std::memory_order_release);
-}
-
-void AudioCoreRuntime::SetOutputOverrides(audio::OutputOverrides overrides) noexcept {
-    // Like the hardware buffer setting, changes apply on the next bind.
-    outputOverrides_.store(overrides, std::memory_order_release);
+void AudioCoreRuntime::SetOutputSettings(AudioCoreOutputSettings settings) noexcept {
+    if (abandoned_.load(std::memory_order_acquire) ||
+        settings.hardwareBufferMs < 1 || settings.hardwareBufferMs > 100) return;
+    ControlScope lock(*this);
+    nextOutput_ = std::move(settings);
 }
 
 void AudioCoreRuntime::OnTransportPlayPause(std::uint64_t revision) noexcept {
@@ -1162,7 +1152,7 @@ void AudioCoreRuntime::OnAudioUnitUninitialized(void* unit, std::uint64_t lastOb
     Wake();
 }
 
-void AudioCoreRuntime::OnNativeClientInitialized(void* client, const wchar_t* endpoint,
+void AudioCoreRuntime::OnNativeClientInitialized(void* client, const wchar_t*,
                                                   AUDCLNT_SHAREMODE, DWORD,
                                                   const WAVEFORMATEX*, HRESULT result) noexcept {
     if (!UiEnabled() || FAILED(result) || !client) return;
@@ -1171,7 +1161,6 @@ void AudioCoreRuntime::OnNativeClientInitialized(void* client, const wchar_t* en
     nativeClient_.store(client, std::memory_order_release);
     nativeInitialized_ = true;
     nativeStarted_ = false;
-    nativeEndpoint_ = endpoint ? endpoint : L"";
     Wake();
 }
 
@@ -1709,7 +1698,7 @@ void AudioCoreRuntime::Emit(AudioCoreRuntimeEvent event, HRESULT result) noexcep
     snapshot.outputFormat = coordinator_.OutputFormat();
     snapshot.sourceFormat = coordinator_.SourceFormat();
     if (event == AudioCoreRuntimeEvent::Active)
-        wcsncpy_s(snapshot.endpointId, nativeEndpoint_.c_str(), _TRUNCATE);
+        wcsncpy_s(snapshot.endpointId, coordinator_.EndpointId().c_str(), _TRUNCATE);
     snapshot.resampled = coordinator_.IsResampling();
     snapshot.reducingBitDepth = coordinator_.IsReducingBitDepth();
     snapshot.sourceMappingExact = coordinator_.IsSourceMappingExact();
@@ -1886,7 +1875,9 @@ void AudioCoreRuntime::TryBindGraphLocked() noexcept {
     const bool localSignedInt32 = ammod::audio::IsUnsupportedLocalInt32(
         snapshot.registration.encodedFormat, snapshot.registration.appleFormatFlags,
         snapshot.registration.sourceBitDepth);
-    const bool allowConversion = allowResampling_.load(std::memory_order_acquire);
+    // The control lock keeps this status stable until Enable copies the config.
+    const auto& output = nextOutput_;
+    const bool allowConversion = output.allowResampling;
     if (localSignedInt32 && !allowConversion) {
         // Reject this media item, not the user's AME intent. Keeping the runtime
         // armed guarantees that replaying the same int32 item is rejected again
@@ -1916,7 +1907,7 @@ void AudioCoreRuntime::TryBindGraphLocked() noexcept {
     const bool decodedLossyAac = IsLossyAacFormat(snapshot.registration.encodedFormat);
     const auto sourceBits = snapshot.registration.sourceBitDepth;
     auto candidates = audio::SelectBitPerfectFormatCandidates(sourceBits, localFloat32);
-    const auto overrideCode = audio::OverrideForSource(outputOverrides_.load(), sourceBits);
+    const auto overrideCode = audio::OverrideForSource(output.outputOverrides, sourceBits);
     if (overrideCode) {
         candidates.values[0] = audio::kOutputOverrides[overrideCode].format;
         candidates.count = 1;
@@ -1930,7 +1921,7 @@ void AudioCoreRuntime::TryBindGraphLocked() noexcept {
             PcmEncoding::SignedInteger, true,
             static_cast<std::uint16_t>(snapshot.registration.sourceBitDepth)};
     }
-    config.sink.endpointId = nativeEndpoint_;
+    config.sink.endpointId = output.endpointId;
     config.sink.periodFrames = PeriodFrames(format.sampleRate);
     config.sink.alignmentRetries = 3;
     config.sink.lifecycleContext = callbacks_.context;
@@ -2472,7 +2463,7 @@ void AudioCoreRuntime::OnAudioQueueDisposed(void* aq) noexcept {
 std::uint32_t AudioCoreRuntime::PeriodFrames(std::uint32_t sampleRate) const noexcept {
     if (!sampleRate) return 0;
     const auto period100ns =
-        static_cast<std::uint64_t>(hardwareBufferMs_.load(std::memory_order_acquire)) * 10000u;
+        static_cast<std::uint64_t>(nextOutput_.hardwareBufferMs) * 10000u;
     const auto frames = (static_cast<std::uint64_t>(sampleRate) * period100ns +
                          kReferenceTimePerSecond / 2u) / kReferenceTimePerSecond;
     return static_cast<std::uint32_t>(std::max<std::uint64_t>(1u, frames));
