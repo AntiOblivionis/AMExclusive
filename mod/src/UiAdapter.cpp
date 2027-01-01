@@ -5,6 +5,9 @@
 #include "UiPlaybackState.h"
 
 #include <windows.h>
+#include <mmdeviceapi.h>
+#include <functiondiscoverykeys_devpkey.h>
+#include <propvarutil.h>
 
 #ifdef GetCurrentTime
 #undef GetCurrentTime
@@ -167,12 +170,13 @@ std::mutex g_uiTargetMutex;
 std::mutex g_transportMutex;
 HANDLE g_pipe{INVALID_HANDLE_VALUE};
 Message g_status{};
-struct OverrideAck {
+struct OutputSettingAck {
     GUID id{};
     HRESULT result{E_PENDING};
     std::uint32_t rate{};
 };
-std::array<OverrideAck, 2> g_overrideAcks{}; // guarded by g_statusMutex
+std::array<OutputSettingAck, 2> g_overrideAcks{}; // guarded by g_statusMutex
+OutputSettingAck g_outputDeviceAck{}; // guarded by g_statusMutex
 std::atomic<bool> g_connected{};
 std::atomic<bool> g_suppressToggle{};
 std::atomic<int> g_programmaticToggleValue{-1};
@@ -296,8 +300,9 @@ std::wstring ErrorText(ErrorCategory category) {
                          L"The current playback device is in use by another app");
     case ErrorCategory::DeviceChanged:
     case ErrorCategory::DeviceInvalidated:
-        return Localized(L"默认播放设备已变化或不可用",
-                         L"The default playback device changed or is unavailable");
+    case ErrorCategory::EndpointUnavailable:
+        return Localized(L"播放设备已变化或不可用",
+                         L"The playback device changed or is unavailable");
     case ErrorCategory::AudioServiceUnavailable:
         return Localized(L"Windows 音频服务当前不可用",
                          L"The Windows Audio service is currently unavailable");
@@ -776,7 +781,6 @@ void ApplyStatus(const Controls::ToggleSwitch& toggle) {
     std::wstring presentation;
     if (status.state == RuntimeState::Active) {
         presentation = Localized(L"已启用", L"Enabled");
-        if (status.endpointName[0]) presentation += L" · " + std::wstring(status.endpointName);
     } else if (status.state == RuntimeState::DisablePending) {
         presentation = Localized(L"正在恢复共享输出…", L"Restoring shared output…");
     } else if (status.enabledIntent && (status.error == ErrorCategory::HookLoadFailed ||
@@ -788,8 +792,7 @@ void ApplyStatus(const Controls::ToggleSwitch& toggle) {
                status.state == RuntimeState::WaitingForStream) {
         presentation = Localized(L"已开启 · 等待播放", L"Enabled · Waiting for playback");
     } else if (status.enabledIntent) {
-        presentation = Localized(L"正在启用当前默认播放设备…",
-                                 L"Enabling the current default playback device…");
+        presentation = Localized(L"正在启用播放设备…", L"Enabling playback device…");
     } else {
         presentation = ErrorText(status.error);
     }
@@ -852,7 +855,7 @@ std::wstring OverrideHelp() {
                      L"Enter valid bits/container bits (e.g. 24/32). Leave blank for automatic selection. Applies when the next song opens.");
 }
 
-std::wstring OverrideResultText(const OverrideAck& ack) {
+std::wstring OverrideResultText(const OutputSettingAck& ack) {
     if (ack.result == S_OK)
         return Localized(L"已保存，下次打开歌曲时生效。", L"Saved. Applies when the next song opens.");
     if (ack.result == AUDCLNT_E_UNSUPPORTED_FORMAT) {
@@ -904,7 +907,7 @@ struct OverrideEditor {
         request = message.requestId;
         {
             std::lock_guard lock(g_statusMutex);
-            g_overrideAcks[bits == 16 ? 0 : 1] = OverrideAck{request};
+            g_overrideAcks[bits == 16 ? 0 : 1] = OutputSettingAck{request};
         }
         if (!TrySendConnectedMessage(message)) {
             label.Text(Localized(L"未连接到独占音频组件，请重试。",
@@ -922,7 +925,7 @@ struct OverrideEditor {
         auto button = apply.get();
         auto label = description.get();
         if (!box || !button || !label) return;
-        OverrideAck ack{};
+        OutputSettingAck ack{};
         std::uint8_t code{};
         {
             std::lock_guard lock(g_statusMutex);
@@ -945,13 +948,183 @@ struct OverrideEditor {
     }
 };
 
-// Settings pages may be cached and revisited. The Apply handler owns each
-// editor. Only resolve its weak XAML references on the owning dispatcher.
-thread_local std::vector<std::weak_ptr<OverrideEditor>> g_overrideEditors;
+std::vector<ammod::audio::OutputDevice> ListOutputDevices() {
+    com_ptr<IMMDeviceEnumerator> enumerator;
+    check_hresult(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER,
+                                   __uuidof(IMMDeviceEnumerator), enumerator.put_void()));
+    com_ptr<IMMDeviceCollection> collection;
+    check_hresult(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, collection.put()));
+    UINT count{};
+    check_hresult(collection->GetCount(&count));
+    std::vector<ammod::audio::OutputDevice> devices;
+    for (UINT index = 0; index < count; ++index) {
+        com_ptr<IMMDevice> device;
+        if (FAILED(collection->Item(index, device.put()))) continue;
+        LPWSTR rawId{};
+        if (FAILED(device->GetId(&rawId)) || !rawId) continue;
+        std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> id(rawId, CoTaskMemFree);
+        if (!*rawId || !ammod::audio::CanSaveEndpointId(rawId)) continue;
+        std::wstring name;
+        com_ptr<IPropertyStore> store;
+        if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, store.put()))) {
+            PROPVARIANT value{};
+            if (SUCCEEDED(store->GetValue(PKEY_Device_FriendlyName, &value)) &&
+                value.vt == VT_LPWSTR && value.pwszVal) name = value.pwszVal;
+            PropVariantClear(&value);
+        }
+        devices.push_back({rawId, name.empty() ? rawId : name});
+    }
+    return devices;
+}
 
-void RefreshOutputOverrides() {
-    std::erase_if(g_overrideEditors, [](const auto& editor) { return editor.expired(); });
-    for (const auto& weak : g_overrideEditors)
+std::wstring OutputDeviceHelp() {
+    return Localized(L"下次打开歌曲时生效。不会更改 Windows 默认设备。",
+                     L"Applies to the next song. The Windows default device stays unchanged.");
+}
+
+struct OutputDevicePicker {
+    weak_ref<Controls::ComboBox> input;
+    weak_ref<Controls::Button> reload;
+    weak_ref<Controls::TextBlock> description;
+    std::vector<ammod::audio::OutputDevice> devices;
+    std::wstring saved;
+    std::wstring feedback;
+    GUID request{};
+    ULONGLONG deadline{};
+    bool loading{};
+    bool rebuild{true};
+
+    static fire_and_forget Load(std::weak_ptr<OutputDevicePicker> target) {
+        try {
+            auto self = target.lock();
+            if (!self || self->loading || self->deadline) co_return;
+            apartment_context ui;
+            self->loading = true;
+            self->Refresh();
+            self.reset();
+            co_await resume_background();
+            std::vector<ammod::audio::OutputDevice> list;
+            bool success{};
+            if (SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {
+                try {
+                    list = ListOutputDevices();
+                    success = true;
+                } catch (...) {
+                    Log(L"playback device enumeration failed");
+                }
+                CoUninitialize();
+            }
+            co_await ui;
+            if (auto picker = target.lock()) {
+                picker->devices = std::move(list);
+                picker->loading = false;
+                picker->rebuild = true;
+                picker->feedback = success ? std::wstring{} :
+                    Localized(L"无法读取播放设备，请刷新。", L"Could not list devices. Try Refresh.");
+                picker->Refresh();
+            }
+        } catch (...) {
+            Log(L"playback device list refresh failed");
+        }
+    }
+
+    void Select() {
+        auto box = input.get();
+        if (!box || loading || rebuild || deadline) return;
+        const auto index = box.SelectedIndex();
+        if (index < 0 || static_cast<std::size_t>(index) > devices.size()) return;
+        const std::wstring id = index ? devices[index - 1].id : L"";
+        if (id == saved) return; // Delayed SelectionChanged from a status refresh.
+        auto message = NewMessage(MessageType::SetOutputDevice, Role::Ui);
+        message.uiPid = GetCurrentProcessId();
+        wcscpy_s(message.preferredEndpointId, id.c_str());
+        request = message.requestId;
+        {
+            std::lock_guard lock(g_statusMutex);
+            g_outputDeviceAck = OutputSettingAck{request};
+        }
+        if (TrySendConnectedMessage(message)) {
+            deadline = GetTickCount64() + 8000;
+        } else {
+            feedback = Localized(L"未连接到独占音频组件，请重试。", L"Audio service disconnected. Try again.");
+            rebuild = true;
+        }
+        Refresh();
+    }
+
+    void Refresh() {
+        auto box = input.get();
+        auto button = reload.get();
+        auto label = description.get();
+        if (!box || !button || !label) return;
+        Message status{};
+        OutputSettingAck ack{};
+        {
+            std::lock_guard lock(g_statusMutex);
+            status = g_status;
+            if (IsEqualGUID(g_outputDeviceAck.id, request)) ack = g_outputDeviceAck;
+        }
+        const bool ready = g_connected.load() && status.role == Role::Broker &&
+            status.minor >= kDeviceSelectionMinor;
+        if (deadline && (ack.result != E_PENDING || !ready || GetTickCount64() >= deadline)) {
+            deadline = 0;
+            rebuild = true;
+            feedback = ack.result == S_OK ? std::wstring{} : OverrideResultText(ack);
+        }
+        box.IsEnabled(ready && !loading && !deadline);
+        button.IsEnabled(!loading && !deadline);
+        if (loading || deadline) {
+            label.Text(loading ? Localized(L"正在读取设备…", L"Loading devices…")
+                               : Localized(L"正在保存…", L"Saving…"));
+            return;
+        }
+        const std::wstring preferred = ready ? status.preferredEndpointId : saved;
+        const auto selected = ammod::audio::SelectedOutputIndex(devices, preferred);
+        const bool offline = selected > devices.size();
+        if (rebuild || saved != preferred) {
+            rebuild = true;
+            saved = preferred;
+            auto items = box.Items();
+            items.Clear();
+            items.Append(box_value(Localized(L"自动（跟随 Apple Music）", L"Automatic (follow Apple Music)")));
+            for (const auto& device : devices) {
+                auto name = device.name;
+                if (std::count_if(devices.begin(), devices.end(), [&](const auto& other) {
+                        return device.name == other.name;
+                    }) > 1) name += L" · " + device.id;
+                items.Append(box_value(name));
+            }
+            if (offline) items.Append(box_value(Localized(L"已选设备不可用", L"Selected device unavailable")));
+            box.SelectedIndex(static_cast<int>(selected));
+            rebuild = false;
+        }
+        std::wstring text = feedback;
+        if (!ready)
+            text = status.role == Role::Broker && status.minor < kDeviceSelectionMinor
+                ? ErrorText(ErrorCategory::ProtocolVersionMismatch)
+                : Localized(L"正在连接独占音频组件…", L"Connecting to the audio service…");
+        if (text.empty() && offline)
+            text = Localized(L"请重新连接设备并刷新，或选择其他输出设备。",
+                             L"Reconnect the device and refresh, or choose another output.");
+        if (text.empty()) text = OutputDeviceHelp();
+        if (ready && status.state == RuntimeState::Active) {
+            const auto current = ammod::audio::SelectedOutputIndex(devices, status.endpointId);
+            if (current && current <= devices.size())
+                text += Localized(L"\n当前输出 · ", L"\nPlaying through · ") + devices[current - 1].name;
+        }
+        if (label.Text() != text) label.Text(text);
+    }
+};
+
+// Settings pages may be cached and revisited. The controls own each editor.
+// Only resolve weak XAML references on the owning dispatcher.
+thread_local std::vector<std::weak_ptr<OverrideEditor>> g_overrideEditors;
+thread_local std::vector<std::weak_ptr<OutputDevicePicker>> g_outputDevicePickers;
+
+template <typename Editor>
+void RefreshEditors(std::vector<std::weak_ptr<Editor>>& editors) {
+    std::erase_if(editors, [](const auto& editor) { return editor.expired(); });
+    for (const auto& weak : editors)
         if (auto editor = weak.lock()) editor->Refresh();
 }
 
@@ -1547,7 +1720,8 @@ void RememberToggle(const Controls::ToggleSwitch& toggle) {
                 }
                 if (auto control = target.get()) ApplyStatus(control);
                 if (auto input = hardwareBuffer.get()) ApplyHardwareBufferStatus(input);
-                RefreshOutputOverrides();
+                RefreshEditors(g_overrideEditors);
+                RefreshEditors(g_outputDevicePickers);
                 if (auto control = resampling.get()) ApplyResamplingStatus(control);
                 if (auto card = outputFormat.get()) ApplyOutputFormatStatus(card);
             } catch (const winrt::hresult_error& error) {
@@ -1891,6 +2065,60 @@ Controls::Border CreateInputCard(const Controls::Border& card, const wchar_t* na
     return CreateSettingsCard(card, name, content);
 }
 
+Controls::Border CreateOutputDeviceCard(const Controls::Border& card,
+    const std::vector<Controls::TextBlock>& nativeText) {
+    Controls::TextBlock title;
+    title.Text(Localized(L"独占输出设备（DAC）", L"Exclusive output device (DAC)"));
+    title.TextWrapping(Xaml::TextWrapping::Wrap);
+    Controls::TextBlock description;
+    description.Text(OutputDeviceHelp());
+    description.TextWrapping(Xaml::TextWrapping::Wrap);
+    if (!nativeText.empty()) title.Style(nativeText[0].Style());
+    if (nativeText.size() > 1) description.Style(nativeText[1].Style());
+    Controls::StackPanel labels;
+    labels.VerticalAlignment(Xaml::VerticalAlignment::Center);
+    labels.Children().Append(title);
+    labels.Children().Append(description);
+
+    Controls::ComboBox input;
+    input.Name(L"AMExclusiveOutputDevice");
+    input.HorizontalAlignment(Xaml::HorizontalAlignment::Stretch);
+    input.VerticalAlignment(Xaml::VerticalAlignment::Center);
+    Automation::AutomationProperties::SetName(input, title.Text());
+    Automation::AutomationProperties::SetHelpText(input, description.Text());
+    Controls::Button reload;
+    reload.Content(box_value(Localized(L"刷新", L"Refresh")));
+    reload.VerticalAlignment(Xaml::VerticalAlignment::Center);
+    Automation::AutomationProperties::SetName(reload,
+        Localized(L"刷新播放设备列表", L"Refresh playback devices"));
+    auto picker = std::make_shared<OutputDevicePicker>();
+    picker->input = make_weak(input);
+    picker->reload = make_weak(reload);
+    picker->description = make_weak(description);
+    g_outputDevicePickers.emplace_back(picker);
+    input.Loaded([picker](auto&&, auto&&) { OutputDevicePicker::Load(picker); });
+    reload.Click([picker](auto&&, auto&&) { OutputDevicePicker::Load(picker); });
+    input.SelectionChanged([picker](auto&&, auto&&) {
+        try {
+            picker->Select();
+        } catch (...) {
+            Log(L"playback device selection failed");
+        }
+    });
+    Controls::Grid row;
+    row.Margin(Xaml::Thickness{0, 8, 0, 0});
+    row.ColumnSpacing(8.0);
+    Controls::ColumnDefinition buttonColumn;
+    buttonColumn.Width(Xaml::GridLength{1.0, Xaml::GridUnitType::Auto});
+    row.ColumnDefinitions().Append(Controls::ColumnDefinition{});
+    row.ColumnDefinitions().Append(buttonColumn);
+    row.Children().Append(input);
+    Controls::Grid::SetColumn(reload, 1);
+    row.Children().Append(reload);
+    labels.Children().Append(row);
+    return CreateSettingsCard(card, L"AMExclusiveOutputDeviceCard", labels);
+}
+
 Controls::Border CreateOutputOverrideCard(const Controls::Border& card,
     const std::vector<Controls::TextBlock>& nativeText, std::uint16_t bits) {
     const auto name = std::to_wstring(bits) +
@@ -2108,8 +2336,8 @@ bool AttachOrRefreshToggle(const Xaml::DependencyObject& page) {
             toggle, Localized(L"独占模式", L"Exclusive mode"));
         Automation::AutomationProperties::SetHelpText(
             toggle,
-            Localized(L"尝试在当前默认播放设备上启用 WASAPI 独占输出",
-                      L"Try to use WASAPI exclusive output on the current default playback device"));
+            Localized(L"在所选播放设备上启用 WASAPI 独占输出",
+                      L"Enable WASAPI exclusive output on the selected playback device"));
         toggle.Toggled([](winrt::Windows::Foundation::IInspectable const& sender,
                           Xaml::RoutedEventArgs const&) {
           try {
@@ -2159,8 +2387,8 @@ bool AttachOrRefreshToggle(const Xaml::DependencyObject& page) {
         title.Text(Localized(L"独占模式", L"Exclusive mode"));
         Controls::TextBlock description;
         description.Text(Localized(
-            L"对当前默认播放设备使用 WASAPI 独占输出。",
-            L"Use WASAPI exclusive output on the current default playback device."));
+            L"对所选播放设备使用 WASAPI 独占输出。",
+            L"Use WASAPI exclusive output on the selected playback device."));
         description.TextWrapping(Xaml::TextWrapping::Wrap);
         Controls::TextBlock statusText;
         statusText.Name(L"AMExclusiveModeStatus");
@@ -2361,6 +2589,7 @@ bool AttachOrRefreshToggle(const Xaml::DependencyObject& page) {
             }
         });
 
+        auto deviceCard = CreateOutputDeviceCard(card, nativeText);
         auto bufferCard = CreateInputCard(card, L"AMExclusiveHardwareBufferCard",
                                           bufferLabels, bufferInput, bufferApply);
         auto override16 = CreateOutputOverrideCard(card, nativeText, 16);
@@ -2369,7 +2598,7 @@ bool AttachOrRefreshToggle(const Xaml::DependencyObject& page) {
         auto formatCard = CreateOutputFormatCard(card, nativeText);
         // Construct all cards before publishing any. If an append fails, only
         // remove this batch, so the next readiness callback can retry cleanly.
-        const Xaml::UIElement cards[]{card, bufferCard, override16, override24, resamplingCard, formatCard};
+        const Xaml::UIElement cards[]{card, deviceCard, bufferCard, override16, override24, resamplingCard, formatCard};
         auto children = target.Children();
         try {
             for (const auto& item : cards) children.Append(item);
@@ -2566,8 +2795,10 @@ DWORD WINAPI PipeThread(void*) {
                 }
                 break;
             }
-            if (incoming.type == MessageType::OutputOverrideResult && incoming.role == Role::Broker) {
+            if (incoming.type == MessageType::OutputSettingResult && incoming.role == Role::Broker) {
                 std::lock_guard lock(g_statusMutex);
+                if (IsEqualGUID(g_outputDeviceAck.id, incoming.requestId))
+                    g_outputDeviceAck.result = incoming.hresult;
                 for (auto& ack : g_overrideAcks) {
                     if (IsEqualGUID(ack.id, incoming.requestId)) {
                         ack.result = incoming.hresult;

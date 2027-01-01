@@ -171,6 +171,7 @@ Stop-AppleMusicRuntime
 Write-ProgressMilestone 32 'stop_runtime'
 
 $preservedMode = $null
+$preservedOutputDevice = $null
 $preservedPeriod100ns = $null
 $preservedAllowResampling = $null
 $preservedOverrides = @{}
@@ -181,6 +182,10 @@ foreach ($existingIni in @(
     foreach ($line in [IO.File]::ReadAllLines($existingIni)) {
         if ($line -match '^\s*mode\s*=\s*(probe|exclusive)\s*$') {
             $preservedMode = $Matches[1].ToLowerInvariant()
+        }
+        if ($line -match '^\s*output_device_id\s*=\s*([!-~]{1,127})\s*$' -and
+            $Matches[1].IndexOfAny([char[]]@('"', "'")) -lt 0) {
+            $preservedOutputDevice = $Matches[1]
         }
         if ($line -match '^\s*(output_override_16|output_override_24)\s*=\s*(16/16|16/24|16/32|24/24|24/32|32/32)\s*$') {
             $preservedOverrides[$Matches[1].ToLowerInvariant()] = $Matches[2]
@@ -228,6 +233,11 @@ if ($preservedMode) {
         $iniText, '(?m)^\s*mode\s*=.*$', "mode=$preservedMode")
     $utf8NoBom = New-Object Text.UTF8Encoding($false)
     [IO.File]::WriteAllText($iniPath, $iniText, $utf8NoBom)
+}
+if ($preservedOutputDevice) {
+    $iniPath = Join-Path $install 'am-exclusive.ini'
+    $iniText = [IO.File]::ReadAllText($iniPath).Replace('output_device_id=', "output_device_id=$preservedOutputDevice")
+    [IO.File]::WriteAllText($iniPath, $iniText, [Text.UTF8Encoding]::new($false))
 }
 if ($preservedPeriod100ns) {
     $iniPath = Join-Path $install 'am-exclusive.ini'

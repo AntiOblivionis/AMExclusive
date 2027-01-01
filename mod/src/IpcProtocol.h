@@ -2,6 +2,7 @@
 
 #include "AudioErrors.h"
 #include "AudioFormatPolicy.h"
+#include "OutputDeviceSelection.h"
 
 #include <windows.h>
 #include <audioclient.h>
@@ -13,9 +14,9 @@ namespace ammod::ipc {
 
 inline constexpr std::uint32_t kMagic = 0x50494D41; // "AMIP" little-endian
 inline constexpr std::uint16_t kProtocolMajor = 2;
-inline constexpr std::uint16_t kProtocolMinor = 3;
-inline constexpr std::size_t kEndpointIdChars = 256;
-inline constexpr std::size_t kEndpointNameChars = 128;
+inline constexpr std::uint16_t kDeviceSelectionMinor = 4;
+inline constexpr std::uint16_t kProtocolMinor = kDeviceSelectionMinor;
+inline constexpr std::size_t kEndpointIdChars = audio::kOutputDeviceIdChars;
 inline constexpr std::size_t kFormatChars = 160;
 inline constexpr std::size_t kDetailChars = 256;
 
@@ -46,7 +47,8 @@ enum class MessageType : std::uint16_t {
     SetAllowResampling = 11,
     SetOutputOverride16 = 12,
     SetOutputOverride24 = 13,
-    OutputOverrideResult = 14,
+    OutputSettingResult = 14,
+    SetOutputDevice = 15,
 };
 
 enum class RuntimeState : std::uint16_t {
@@ -117,8 +119,11 @@ struct Message {
     // Protocol 2.3 reuses six reserved bytes. Older peers send zeroes.
     audio::OutputOverrides outputOverrides{};
     std::uint32_t activeSampleRate{};
+    // 2.4 partitions the old ID/name space into three IDs. The first two
+    // describe the current song. The Broker owns the next-song preference.
     wchar_t endpointId[kEndpointIdChars]{};
-    wchar_t endpointName[kEndpointNameChars]{};
+    wchar_t nativeEndpointId[kEndpointIdChars]{};
+    wchar_t preferredEndpointId[kEndpointIdChars]{};
     wchar_t format[kFormatChars]{};
     wchar_t detail[kDetailChars]{};
 };
@@ -131,7 +136,10 @@ static_assert(sizeof(Message) < 4096);
 inline bool IsValid(const Message& message) noexcept {
     return message.magic == kMagic && message.major == kProtocolMajor &&
            message.bytes == sizeof(Message) && message.type != MessageType::Invalid &&
-           message.role != Role::Unknown;
+           message.role != Role::Unknown &&
+           (message.minor < kDeviceSelectionMinor ||
+            (!message.endpointId[kEndpointIdChars - 1] && !message.nativeEndpointId[kEndpointIdChars - 1] &&
+             !message.preferredEndpointId[kEndpointIdChars - 1]));
 }
 
 inline ErrorCategory CategorizeAudioError(HRESULT hr) noexcept {
@@ -151,6 +159,7 @@ inline ErrorCategory CategorizeAudioError(HRESULT hr) noexcept {
     case AUDCLNT_E_DEVICE_INVALIDATED: return ErrorCategory::DeviceInvalidated;
     case AUDCLNT_E_SERVICE_NOT_RUNNING: return ErrorCategory::AudioServiceUnavailable;
     case AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED: return ErrorCategory::BufferSizeNotAligned;
+    case ammod::audio::kOutputDeviceUnavailable:
     case AUDCLNT_E_ENDPOINT_CREATE_FAILED: return ErrorCategory::EndpointUnavailable;
     default: return ErrorCategory::InitializeFailed;
     }

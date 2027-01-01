@@ -2063,7 +2063,7 @@ void SendAgentEvent(ammod::ipc::MessageType type, ammod::ipc::RuntimeState state
                     const std::wstring& detail = {},
                     const std::wstring& displayFormat = {},
                     std::uint64_t contextToken = 0, std::uint64_t eventEpoch = 0,
-                    std::uint32_t activeSampleRate = 0) {
+                    std::uint32_t activeSampleRate = 0, std::wstring_view nativeEndpoint = L"") {
     using namespace ammod::ipc;
     if (!g_ipcConnected.load()) return;
     auto message = NewMessage(type, Role::Agent);
@@ -2074,6 +2074,7 @@ void SendAgentEvent(ammod::ipc::MessageType type, ammod::ipc::RuntimeState state
     message.error = category;
     message.activeSampleRate = activeSampleRate;
     CopyText(message.endpointId, endpoint);
+    CopyText(message.nativeEndpointId, nativeEndpoint);
     CopyText(message.format, displayFormat.empty() ? FormatText(format) : displayFormat);
     CopyText(message.detail, detail);
     std::lock_guard lock(g_outboundMutex);
@@ -2156,7 +2157,8 @@ void AudioCoreRuntimeEventCallback(void*, const ammod::audio_v2::AudioCoreRuntim
                        ammod::ipc::RuntimeState::Active, true, snapshot.endpointId, nullptr, S_OK,
                        ammod::ipc::ErrorCategory::None,
                        (floatOutput || !sourceMappingExact) ? L"converted" : depthReduced ? (resampled ? L"resampled-requantized" : L"requantized") :
-                           (resampled ? L"resampled" : L"native"), displayFormat, snapshot.contextToken, snapshot.epoch, format.sampleRate);
+                           (resampled ? L"resampled" : L"native"), displayFormat, snapshot.contextToken,
+                       snapshot.epoch, format.sampleRate, snapshot.nativeEndpointId);
         break;
     }
     case ammod::audio_v2::AudioCoreRuntimeEvent::Faulted: {
@@ -4143,11 +4145,13 @@ DWORD WINAPI PipeClientLoop(void*) {
                 if (GetLastError() == ERROR_TIMEOUT) continue;
                 break;
             }
-            if (incoming.type == MessageType::HelloAck && incoming.minor < 2) {
-                Log(L"broker lacks scoped audio-event support; connection retired");
+            if (incoming.type == MessageType::HelloAck && incoming.minor < kDeviceSelectionMinor) {
+                Log(L"broker lacks output device selection support; connection retired");
                 break;
             }
             if (incoming.type == MessageType::StatusChanged) {
+                if (incoming.minor < kDeviceSelectionMinor)
+                    break;
                 if (incoming.generation < lastStatusGeneration) {
                     Log(L"ignored stale broker status generation=" +
                         std::to_wstring(incoming.generation) + L" latest=" +
@@ -4162,6 +4166,7 @@ DWORD WINAPI PipeClientLoop(void*) {
                 g_audioCoreRuntime.SetHardwareBufferMilliseconds(hardwareBufferMs);
                 g_audioCoreRuntime.SetAllowResampling(incoming.allowResampling != 0);
                 g_audioCoreRuntime.SetOutputOverrides(incoming.outputOverrides);
+                g_audioCoreRuntime.SetPreferredEndpoint(incoming.preferredEndpointId);
                 g_ipcEnabled.store(enabled, std::memory_order_release);
                 if (!enabled) g_nativeP0Puller.DisableForUiOff();
                 g_audioCoreGate.SetUiEnabled(enabled);

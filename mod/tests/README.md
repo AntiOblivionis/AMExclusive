@@ -1,3 +1,20 @@
+# Output device selection
+
+Run the portable selection tests from `mod` with a C++20 compiler:
+
+```sh
+c++ -std=c++20 -Isrc tests/OutputDeviceSelectionTest.cpp -o output-device-test
+./output-device-test
+```
+
+For a Windows playback check, lower the hardware volume and connect two outputs.
+
+1. Leave **Automatic** selected. Verify the original Apple Music route.
+2. During playback, select a different DAC. Verify the current track stays on the original device and the next track uses the new DAC. Check the reported output name and confirm Windows still has the original default.
+3. Restart Apple Music and the broker. Check the selection persists. Repeat after upgrading the installation.
+4. Disconnect the selected DAC and refresh. Verify it appears unavailable and starting a song reports an error without switching to another device.
+5. Reconnect it, refresh and retry. Then choose **Automatic** and check the next track uses the original route again.
+
 # WASAPI drain hardware regression probe
 
 Build explicitly (the target is excluded from normal builds):

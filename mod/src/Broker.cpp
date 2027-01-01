@@ -1,6 +1,7 @@
 #include "BoundedLog.h"
 #include "IpcProtocol.h"
 #include "IpcTransport.h"
+#include "RenderEndpoint.h"
 #include "audio_v2/ResamplingPolicy.h"
 
 #include <wrl/client.h>
@@ -71,6 +72,20 @@ bool WriteAllowResampling(bool enabled) {
 
 using namespace ammod::ipc;
 
+std::wstring ReadOutputDevice() {
+    wchar_t id[kEndpointIdChars + 1]{};
+    GetPrivateProfileStringW(L"mod", L"output_device_id", L"", id,
+        static_cast<DWORD>(std::size(id)), BrokerIniPath().c_str());
+    return ammod::audio::CanSaveEndpointId(id) ? id : L"";
+}
+
+bool WriteOutputDevice(const wchar_t* id) {
+    const auto path = BrokerIniPath();
+    if (!WritePrivateProfileStringW(L"mod", L"output_device_id", id, path.c_str())) return false;
+    (void)WritePrivateProfileStringW(nullptr, nullptr, nullptr, path.c_str());
+    return ReadOutputDevice() == id;
+}
+
 const wchar_t* OverrideKey(std::uint16_t bits) {
     return bits == 16 ? L"output_override_16" : L"output_override_24";
 }
@@ -91,22 +106,24 @@ bool WriteOutputOverride(std::uint16_t bits, std::uint8_t code) {
     return ReadOutputOverride(bits) == code;
 }
 
+HRESULT ResolveOutputDevice(const wchar_t* id, IMMDevice** device) {
+    Microsoft::WRL::ComPtr<IMMDeviceEnumerator> enumerator;
+    HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(&enumerator));
+    return FAILED(hr) ? hr : ammod::audio::ResolveRenderEndpoint(enumerator.Get(), id, device);
+}
+
 // Probe without opening a second exclusive stream during playback.
 HRESULT ProbeOutputOverride(const Message& status, std::uint16_t bits, std::uint8_t code) {
     using namespace ammod::audio_v2;
     using Microsoft::WRL::ComPtr;
-    ComPtr<IMMDeviceEnumerator> enumerator;
-    HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER,
-                                  IID_PPV_ARGS(&enumerator));
-    if (FAILED(hr)) return hr;
     ComPtr<IMMDevice> device;
     const bool active = status.state == RuntimeState::Active;
-    if (active && status.endpointId[0]) {
-        if (status.endpointId[kEndpointIdChars - 1]) return E_INVALIDARG;
-        hr = enumerator->GetDevice(status.endpointId, &device);
-    } else {
-        hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
-    }
+    // Switching back to Automatic must probe Apple's route even if the
+    // current song is still playing on a previously pinned DAC.
+    const auto id = ammod::audio::OutputEndpoint(status.preferredEndpointId,
+                                                active ? status.nativeEndpointId : L"");
+    HRESULT hr = ResolveOutputDevice(id.data(), &device);
     if (FAILED(hr)) return hr;
     ComPtr<IAudioClient> client;
     hr = device->Activate(__uuidof(IAudioClient), CLSCTX_INPROC_SERVER, nullptr,
@@ -280,8 +297,8 @@ void ShowErrorDialogAsync(ErrorCategory error, HRESULT result,
                              : L"The playback device changed or is unavailable.";
             break;
         case ErrorCategory::EndpointUnavailable:
-            reason = chinese ? L"当前默认播放设备不可用。"
-                             : L"The current default playback device is unavailable.";
+            reason = chinese ? L"播放设备不可用。请重新连接设备，或在播放设置中选择其他输出设备。"
+                             : L"Playback device unavailable. Reconnect it or select another device in Playback settings.";
             break;
         case ErrorCategory::AudioServiceUnavailable:
             reason = chinese ? L"Windows 音频服务当前不可用。"
@@ -890,7 +907,30 @@ void PublishStatus(HANDLE source) {
     Broadcast(status, source);
 }
 
-void HandleOutputOverride(const Message& incoming, HANDLE source) {
+HRESULT SetOutputDevice(const Message& incoming) {
+    const auto& id = incoming.preferredEndpointId;
+    if (incoming.minor < kDeviceSelectionMinor || !ammod::audio::CanSaveEndpointId(id))
+        return E_INVALIDARG;
+
+    // Keep driver calls outside g_mutex. Automatic routing works offline.
+    if (id[0]) {
+        HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (FAILED(hr)) return hr;
+        {
+            Microsoft::WRL::ComPtr<IMMDevice> device;
+            hr = ResolveOutputDevice(id, &device);
+        }
+        CoUninitialize();
+        if (FAILED(hr)) return hr;
+    }
+    std::lock_guard lock(g_mutex);
+    if (!WriteOutputDevice(id)) return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+    wcscpy_s(g_status.preferredEndpointId, id);
+    ++g_status.generation;
+    return S_OK;
+}
+
+void HandleOutputSetting(const Message& incoming, HANDLE source) {
     if (incoming.role != Role::Ui && incoming.role != Role::Controller) return;
     Message status{};
     {
@@ -901,10 +941,16 @@ void HandleOutputOverride(const Message& incoming, HANDLE source) {
         status = g_status;
     }
 
+    auto reply = NewMessage(MessageType::OutputSettingResult, Role::Broker);
+    reply.requestId = incoming.requestId;
+    if (incoming.type == MessageType::SetOutputDevice) {
+        reply.hresult = SetOutputDevice(incoming);
+        if (reply.hresult == S_OK) PublishStatus(source);
+        WriteMessage(source, reply);
+        return;
+    }
     const std::uint16_t bits = incoming.type == MessageType::SetOutputOverride16 ? 16 : 24;
     const auto code = bits == 16 ? incoming.outputOverrides.for16 : incoming.outputOverrides.for24;
-    auto reply = NewMessage(MessageType::OutputOverrideResult, Role::Broker);
-    reply.requestId = incoming.requestId;
     if (status.state == RuntimeState::Active) reply.activeSampleRate = status.activeSampleRate;
     if (!ammod::audio::IsOutputOverrideValid(bits, code)) {
         reply.hresult = E_INVALIDARG;
@@ -920,9 +966,10 @@ void HandleOutputOverride(const Message& incoming, HANDLE source) {
         std::lock_guard lock(g_mutex);
         const bool active = status.state == RuntimeState::Active;
         if (code && (active != (g_status.state == RuntimeState::Active) ||
+            wcscmp(g_status.preferredEndpointId, status.preferredEndpointId) != 0 ||
             g_status.allowResampling != status.allowResampling ||
             (active && (g_status.activeSampleRate != status.activeSampleRate ||
-                wcsncmp(g_status.endpointId, status.endpointId, kEndpointIdChars) != 0)))) {
+                wcscmp(g_status.nativeEndpointId, status.nativeEndpointId) != 0)))) {
             reply.hresult = HRESULT_FROM_WIN32(ERROR_RETRY);
         } else if (!WriteOutputOverride(bits, code)) {
             reply.hresult = HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
@@ -939,9 +986,10 @@ void HandleOutputOverride(const Message& incoming, HANDLE source) {
 void HandleMessage(const Message& incoming, HANDLE source) {
     Log(L"handle type=" + std::to_wstring(static_cast<unsigned>(incoming.type)) +
         L" role=" + std::to_wstring(static_cast<unsigned>(incoming.role)));
-    if (incoming.type == MessageType::SetOutputOverride16 ||
+    if (incoming.type == MessageType::SetOutputDevice ||
+        incoming.type == MessageType::SetOutputOverride16 ||
         incoming.type == MessageType::SetOutputOverride24) {
-        HandleOutputOverride(incoming, source);
+        HandleOutputSetting(incoming, source);
         return;
     }
     if (incoming.type == MessageType::TransportIntent &&
@@ -964,7 +1012,7 @@ void HandleMessage(const Message& incoming, HANDLE source) {
             })) return;
         const auto intentToken = g_status.requestId;
         if (incoming.role == Role::Agent &&
-            (source != g_authoritativeAgentPipe || incoming.minor < 2 ||
+            (source != g_authoritativeAgentPipe || incoming.minor < kDeviceSelectionMinor ||
              !IsEqualGUID(incoming.requestId, intentToken))) return;
         if (incoming.type == MessageType::SetEnabled) {
             if (incoming.role != Role::Ui && incoming.role != Role::Controller) return;
@@ -1011,54 +1059,24 @@ void HandleMessage(const Message& incoming, HANDLE source) {
                         std::to_wstring(GetLastError()));
                 }
             }
-        } else if (incoming.type == MessageType::StatusChanged && incoming.role == Role::Agent) {
-            const auto generation = std::max(g_status.generation + 1, incoming.generation);
-            const auto persistedIntent = g_status.enabledIntent;
-            const auto persistedHardwareBufferMs = g_status.hardwareBufferMs;
-            const auto persistedAllowResampling = g_status.allowResampling;
-            const auto persistedOverrides = g_status.outputOverrides;
-            g_status = incoming;
-            g_status.minor = kProtocolMinor;
-            g_status.outputOverrides = persistedOverrides;
-            g_status.type = MessageType::StatusChanged;
-            g_status.role = Role::Broker;
-            g_status.generation = generation;
-            // Agent lifecycle/status events describe the current processing
-            // phase; they do not represent a user toggle. Preserve the
-            // broker-owned intent so an Agent event cannot erase the user's
-            // persisted exclusive request.
-            if (incoming.role == Role::Agent) {
-                g_status.enabledIntent = persistedIntent;
-                g_status.hardwareBufferMs = persistedHardwareBufferMs;
-                g_status.allowResampling = persistedAllowResampling;
-                if (persistedIntent && incoming.state == RuntimeState::Off) {
+        } else if (incoming.role == Role::Agent &&
+                   (incoming.type == MessageType::StatusChanged || incoming.type == MessageType::AttemptFailed)) {
+            // Only take live playback fields. Agent events may describe a song
+            // bound before the user changed the DAC or other output settings.
+            g_status.generation = std::max(g_status.generation + 1, incoming.generation);
+            g_status.agentPid = incoming.agentPid;
+            g_status.state = incoming.state;
+            g_status.error = incoming.error;
+            g_status.hresult = incoming.hresult;
+            g_status.activeSampleRate = incoming.activeSampleRate;
+            wcsncpy_s(g_status.endpointId, incoming.endpointId, kEndpointIdChars - 1);
+            wcsncpy_s(g_status.nativeEndpointId, incoming.nativeEndpointId, kEndpointIdChars - 1);
+            wcsncpy_s(g_status.format, incoming.format, kFormatChars - 1);
+            wcsncpy_s(g_status.detail, incoming.detail, kDetailChars - 1);
+            if (g_status.enabledIntent) {
+                showError = incoming.type == MessageType::AttemptFailed;
+                if (showError || incoming.state == RuntimeState::Off)
                     g_status.state = RuntimeState::WaitingForStream;
-                }
-            }
-        } else if (incoming.type == MessageType::AttemptFailed && incoming.role == Role::Agent) {
-            const auto generation = std::max(g_status.generation + 1, incoming.generation);
-            const auto persistedIntent = g_status.enabledIntent;
-            const auto persistedHardwareBufferMs = g_status.hardwareBufferMs;
-            const auto persistedAllowResampling = g_status.allowResampling;
-            const auto persistedOverrides = g_status.outputOverrides;
-            g_status = incoming;
-            g_status.minor = kProtocolMinor;
-            g_status.outputOverrides = persistedOverrides;
-            g_status.type = MessageType::StatusChanged;
-            g_status.role = Role::Broker;
-            g_status.generation = generation;
-            g_status.hardwareBufferMs = persistedHardwareBufferMs;
-            g_status.allowResampling = persistedAllowResampling;
-            if (persistedIntent) {
-                // Retire the failed attempt, not the user's AME preference.
-                // The Agent receives this status and arms a fresh generation
-                // for the next naturally opened song.
-                g_status.enabledIntent = persistedIntent;
-                g_status.state = RuntimeState::WaitingForStream;
-                showError = true;
-            } else {
-                g_status.enabledIntent = 0;
-                g_status.state = RuntimeState::Off;
             }
         } else {
             return;
@@ -1122,7 +1140,7 @@ void ClientThread(HANDLE pipe) {
         CloseHandle(pipe);
         return;
     }
-    if (hello.role == Role::Agent && hello.minor < 2) {
+    if (hello.role == Role::Agent && hello.minor < kDeviceSelectionMinor) {
         ReportComponentFailure(ErrorCategory::ProtocolVersionMismatch,
                                HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH), true);
         DisconnectNamedPipe(pipe);
@@ -1189,6 +1207,7 @@ int wmain() {
     g_status.enabledIntent = _wcsicmp(savedMode, L"exclusive") == 0 ? 1 : 0;
     g_status.hardwareBufferMs = ReadHardwareBufferMs();
     g_status.allowResampling = ReadAllowResampling() ? 1 : 0;
+    wcscpy_s(g_status.preferredEndpointId, ReadOutputDevice().c_str());
     g_status.outputOverrides = {ReadOutputOverride(16), ReadOutputOverride(24)};
     g_status.state = g_status.enabledIntent ? RuntimeState::WaitingForStream : RuntimeState::Off;
     Log(L"companion started pid=" + std::to_wstring(GetCurrentProcessId()) +

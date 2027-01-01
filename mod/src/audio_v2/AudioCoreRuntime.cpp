@@ -244,6 +244,12 @@ void AudioCoreRuntime::SetOutputOverrides(audio::OutputOverrides overrides) noex
     outputOverrides_.store(overrides, std::memory_order_release);
 }
 
+void AudioCoreRuntime::SetPreferredEndpoint(const wchar_t* id) noexcept {
+    ControlScope lock(*this);
+    // A bound sink keeps its own endpoint until the next graph is bound.
+    preferredEndpoint_ = id;
+}
+
 void AudioCoreRuntime::OnTransportPlayPause(std::uint64_t revision) noexcept {
     if (!UiEnabled()) return;
     ControlScope lock(*this);
@@ -1708,8 +1714,13 @@ void AudioCoreRuntime::Emit(AudioCoreRuntimeEvent event, HRESULT result) noexcep
     snapshot.converter = BoundConverter();
     snapshot.outputFormat = coordinator_.OutputFormat();
     snapshot.sourceFormat = coordinator_.SourceFormat();
-    if (event == AudioCoreRuntimeEvent::Active)
-        wcsncpy_s(snapshot.endpointId, nativeEndpoint_.c_str(), _TRUNCATE);
+    if (event == AudioCoreRuntimeEvent::Active) {
+        const auto& current = coordinator_.Sink().EndpointId();
+        if (current.size() < std::size(snapshot.endpointId))
+            wcscpy_s(snapshot.endpointId, current.c_str());
+        if (nativeEndpoint_.size() < std::size(snapshot.nativeEndpointId))
+            wcscpy_s(snapshot.nativeEndpointId, nativeEndpoint_.c_str());
+    }
     snapshot.resampled = coordinator_.IsResampling();
     snapshot.reducingBitDepth = coordinator_.IsReducingBitDepth();
     snapshot.sourceMappingExact = coordinator_.IsSourceMappingExact();
@@ -1930,7 +1941,7 @@ void AudioCoreRuntime::TryBindGraphLocked() noexcept {
             PcmEncoding::SignedInteger, true,
             static_cast<std::uint16_t>(snapshot.registration.sourceBitDepth)};
     }
-    config.sink.endpointId = nativeEndpoint_;
+    config.sink.endpointId = audio::OutputEndpoint(preferredEndpoint_, nativeEndpoint_);
     config.sink.periodFrames = PeriodFrames(format.sampleRate);
     config.sink.alignmentRetries = 3;
     config.sink.lifecycleContext = callbacks_.context;

@@ -8,6 +8,7 @@
 #include "WasapiExclusiveSink.h"
 #include "../ProcessLifetime.h"
 #include "../AudioFormatPolicy.h"
+#include "../OutputDeviceSelection.h"
 
 #include <audioclient.h>
 #include <windows.h>
@@ -136,7 +137,8 @@ struct AudioCoreRuntimeEventSnapshot final {
     std::uint64_t mediaGeneration{};
     void* converter{};
     PcmFormat outputFormat{}, sourceFormat{};
-    wchar_t endpointId[256]{};
+    wchar_t endpointId[audio::kOutputDeviceIdChars]{};
+    wchar_t nativeEndpointId[audio::kOutputDeviceIdChars]{};
     bool resampled{}, reducingBitDepth{}, sourceMappingExact{}, converting{};
     AudioCoreRuntimeStats stats{};
     AudioCoreRuntimeDiagnostics diagnostics{};
@@ -164,6 +166,7 @@ public:
     void SetHardwareBufferMilliseconds(std::uint32_t milliseconds) noexcept;
     void SetAllowResampling(bool enabled) noexcept;
     void SetOutputOverrides(audio::OutputOverrides overrides) noexcept;
+    void SetPreferredEndpoint(const wchar_t* id) noexcept;
     bool UiEnabled() const noexcept { return uiEnabled_.load(std::memory_order_acquire); }
 
     // UI transport intents are control-plane only. They gate when the exact
@@ -461,6 +464,7 @@ private:
     std::atomic<std::uint64_t> boundMediaGeneration_{};
     std::uint32_t requiredPrebufferFrames_{};
     std::wstring nativeEndpoint_;
+    std::wstring preferredEndpoint_;
     ULONGLONG nextTelemetryTick_{};
     // Read-only classifier snapshots continue while the UI switch is Off.
     // This is deliberately separate from the Active telemetry tick so an

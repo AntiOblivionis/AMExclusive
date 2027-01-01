@@ -105,6 +105,7 @@ public:
     WasapiSinkState State() const noexcept { return state_.load(std::memory_order_acquire); }
     WasapiSinkStats Stats() const noexcept;
     const PcmFormat& Format() const noexcept { return config_.format; }
+    const std::wstring& EndpointId() const noexcept { return config_.endpointId; }
     std::uint32_t BufferFrames() const noexcept { return bufferFrames_; }
     bool WaitingForSource() const noexcept {
         return waitingForSource_.load(std::memory_order_acquire);

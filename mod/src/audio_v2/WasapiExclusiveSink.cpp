@@ -2,6 +2,7 @@
 #include "NativeRenderGateProxy.h"
 #include "ResamplingPolicy.h"
 #include "../AudioErrors.h"
+#include "../RenderEndpoint.h"
 
 #include <avrt.h>
 
@@ -98,10 +99,11 @@ HRESULT WasapiExclusiveSink::Open(const WasapiSinkConfig& config) noexcept {
                                   __uuidof(IMMDeviceEnumerator),
                                   reinterpret_cast<void**>(&enumerator_));
     if (SUCCEEDED(hr)) {
-        if (config_.endpointId.empty()) {
-            hr = enumerator_->GetDefaultAudioEndpoint(eRender, eConsole, &device_);
-        } else {
-            hr = enumerator_->GetDevice(config_.endpointId.c_str(), &device_);
+        hr = audio::ResolveRenderEndpoint(enumerator_, config_.endpointId.c_str(), &device_);
+        if (SUCCEEDED(hr) && config_.endpointId.empty()) {
+            LPWSTR id{};
+            if (SUCCEEDED(device_->GetId(&id)) && id) config_.endpointId = id;
+            CoTaskMemFree(id);
         }
     }
     if (SUCCEEDED(hr)) hr = ActivateClient();
