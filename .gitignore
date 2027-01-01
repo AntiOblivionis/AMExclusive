@@ -91,6 +91,7 @@ dist/
 **/*.jpg
 **/*.jpeg
 **/*.png
+!/assets/nixie.png
 **/*.gif
 **/*.webp
 **/*.bmp

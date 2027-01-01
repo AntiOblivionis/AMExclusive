@@ -15,16 +15,21 @@
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Globalization.h>
+#include <winrt/Windows.Storage.Streams.h>
 #include <winrt/Microsoft.UI.Xaml.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
+#include <winrt/Microsoft.UI.Xaml.Automation.Peers.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Microsoft.UI.Xaml.Input.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
+#include <winrt/Microsoft.UI.Xaml.Media.Imaging.h>
 #include <winrt/Microsoft.UI.Xaml.Data.h>
 #include <winrt/Microsoft.UI.Dispatching.h>
 #include "WinRtMetadataResolver.h"
 #include <inspectable.h>
+#include <shcore.h>
+#include <shlwapi.h>
 
 #include <algorithm>
 #include <array>
@@ -828,35 +833,7 @@ void ApplyStatus(const Controls::ToggleSwitch& toggle) {
     g_suppressToggle.store(false);
 }
 
-void ApplyOutputFormatStatus(const Controls::Border& card) {
-    const auto status = StatusSnapshot();
-    const bool visible = status.state == RuntimeState::Active && status.format[0];
-    std::wstring presentation;
-    if (visible) {
-        presentation = status.format;
-        const std::wstring_view detail(status.detail);
-        if (detail == L"converted")
-            presentation += Localized(L" · 已转换格式", L" · Format converted");
-        else if (detail == L"resampled-requantized")
-            presentation += Localized(L" · 已重采样并降低位深", L" · Resampled and bit depth reduced");
-        else if (detail == L"requantized")
-            presentation += Localized(L" · 已降低位深", L" · Bit depth reduced");
-        else if (detail == L"resampled")
-            presentation += Localized(L" · 已重采样", L" · Resampled");
-        else presentation += L" · bit-perfect";
-    }
-    // Read the logical children so the text also updates while the card is collapsed.
-    if (auto labels = card.Child().try_as<Controls::StackPanel>()) {
-        for (auto child : labels.Children()) {
-            if (auto text = child.try_as<Controls::TextBlock>();
-                text && text.Name() == L"AMExclusiveOutputFormat") {
-                text.Text(presentation);
-                break;
-            }
-        }
-    }
-    card.Visibility(visible ? Xaml::Visibility::Visible : Xaml::Visibility::Collapsed);
-}
+void ApplyOutputFormatStatus(const Controls::Border& card);
 
 void ApplyResamplingStatus(const Controls::ToggleSwitch& toggle) {
     if (!toggle) return;
@@ -2238,6 +2215,145 @@ std::pair<Controls::Border, Controls::ToggleSwitch> CreateResamplingCard(
     return {resamplingCard, resamplingToggle};
 }
 
+Windows::Storage::Streams::IRandomAccessStream OpenUiAsset(const wchar_t* name) {
+    auto resource = FindResourceW(g_module, name, RT_RCDATA);
+    if (!resource) throw_last_error();
+    const auto bytes = static_cast<const BYTE*>(LockResource(LoadResource(g_module, resource)));
+    if (!bytes) throw_hresult(E_FAIL);
+    com_ptr<IStream> stream;
+    stream.attach(SHCreateMemStream(bytes, SizeofResource(g_module, resource)));
+    if (!stream) throw_hresult(E_OUTOFMEMORY);
+    Windows::Storage::Streams::IRandomAccessStream result{nullptr};
+    check_hresult(CreateRandomAccessStreamOverStream(stream.get(), BSOS_DEFAULT,
+        guid_of<decltype(result)>(), put_abi(result)));
+    return result;
+}
+
+Controls::Viewbox FitDisplay(Xaml::HorizontalAlignment alignment) {
+    Controls::Viewbox view;
+    view.Stretch(Media::Stretch::Uniform);
+    view.StretchDirection(Controls::StretchDirection::DownOnly);
+    view.HorizontalAlignment(alignment);
+    view.VerticalAlignment(Xaml::VerticalAlignment::Center);
+    return view;
+}
+
+Controls::StackPanel FormatRow(const Media::ImageSource& tubes, std::wstring_view format,
+                               std::wstring_view caption) {
+    Controls::StackPanel row;
+    row.Orientation(Controls::Orientation::Horizontal);
+    row.HorizontalAlignment(Xaml::HorizontalAlignment::Left);
+    auto label = [&](std::wstring_view text, double left, double right) {
+        Controls::TextBlock block;
+        block.Text(hstring(text));
+        block.Margin({left, 0, right, 0});
+        block.VerticalAlignment(Xaml::VerticalAlignment::Center);
+        // The complete reading is announced once by the status text.
+        Automation::AutomationProperties::SetAccessibilityView(block, Automation::Peers::AccessibilityView::Raw);
+        row.Children().Append(block);
+    };
+    if (!caption.empty()) label(caption, 0, 8);
+    // The embedded strip contains equal-width cells for 0–9 and the decimal point.
+    constexpr std::wstring_view digits = L"0123456789.";
+    while (!format.empty()) {
+        const auto index = digits.find(format.front());
+        if (index == std::wstring_view::npos) {
+            auto part = format.substr(0, format.find_first_of(digits));
+            format.remove_prefix(part.size());
+            if (part.starts_with(L"-bit") || part.starts_with(L' ')) part.remove_prefix(1);
+            if (part.ends_with(L' ')) part.remove_suffix(1);
+            label(part, 6, format.empty() ? 0 : 6);
+            continue;
+        }
+        Media::MatrixTransform crop;
+        crop.Matrix({static_cast<double>(digits.size()), 0, 0, 1, -static_cast<double>(index), 0});
+        Media::ImageBrush brush;
+        brush.ImageSource(tubes);
+        brush.Stretch(Media::Stretch::Fill);
+        brush.RelativeTransform(crop);
+        Controls::Border tube;
+        tube.Width(26);
+        tube.Height(44);
+        tube.Background(brush);
+        row.Children().Append(tube);
+        format.remove_prefix(1);
+    }
+    return row;
+}
+
+std::wstring RateFirst(std::wstring_view row) {
+    constexpr std::wstring_view separator = L" / ";
+    const auto split = row.find(separator);
+    if (split == row.npos || !row.ends_with(L" kHz")) return std::wstring(row);
+    return std::wstring(row.substr(split + separator.size())) + L" / " + std::wstring(row.substr(0, split));
+}
+
+void ShowFormat(const Controls::Viewbox& view, std::wstring_view format, std::wstring_view output) {
+    // One decoded strip per settings page, shared by every tube and both rows.
+    auto tubes = view.Tag().try_as<Media::Imaging::BitmapImage>();
+    if (!tubes) {
+        tubes = Media::Imaging::BitmapImage();
+        tubes.SetSource(OpenUiAsset(L"AME_NIXIE"));
+        view.Tag(tubes);
+    }
+    if (output.empty()) {
+        view.Child(FormatRow(tubes, format, {}));
+        return;
+    }
+    Controls::StackPanel rows;
+    rows.Spacing(3);
+    rows.Children().Append(FormatRow(tubes, format, Localized(L"音源", L"Source")));
+    rows.Children().Append(FormatRow(tubes, output, Localized(L"输出", L"Output")));
+    view.Child(rows);
+}
+
+void ApplyOutputFormatStatus(const Controls::Border& card) {
+    const auto status = StatusSnapshot();
+    if (status.state != RuntimeState::Active || !status.format[0]) {
+        card.Visibility(Xaml::Visibility::Collapsed);
+        return;
+    }
+    const std::wstring_view detail(status.detail, wcsnlen_s(status.detail, std::size(status.detail)));
+    const std::wstring format(status.format, wcsnlen_s(status.format, std::size(status.format)));
+    std::wstring note = L"bit-perfect";
+    if (detail == L"converted")
+        note = Localized(L"已转换格式", L"Format converted");
+    else if (detail == L"resampled-requantized")
+        note = Localized(L"已重采样并降低位深", L"Resampled and bit depth reduced");
+    else if (detail == L"requantized")
+        note = Localized(L"已降低位深", L"Bit depth reduced");
+    else if (detail == L"resampled")
+        note = Localized(L"已重采样", L"Resampled");
+
+    const hstring key(format + L" · " + note);
+    if (unbox_value_or<hstring>(card.Tag(), {}) != key) {
+        // Keep the engine's wire format intact. Reorder each side for both the tubes and screen readers.
+        constexpr std::wstring_view arrow = L" -> ";
+        const std::wstring_view raw(format);
+        const auto split = raw.find(arrow);
+        const auto first = RateFirst(raw.substr(0, split));
+        const auto output = split == raw.npos ? std::wstring{} : RateFirst(raw.substr(split + arrow.size()));
+        const hstring reading(first + (output.empty() ? L"" : L" -> " + output) + L" · " + note);
+        // Use logical children while the card is still collapsed.
+        const auto content = card.Child().as<Controls::Grid>().Children();
+        const auto labels = content.GetAt(0).as<Controls::StackPanel>();
+        const auto text = labels.Children().GetAt(1).as<Controls::TextBlock>();
+        const auto view = content.GetAt(1).as<Controls::Viewbox>();
+        try {
+            ShowFormat(view, first, output);
+            text.Text(note);
+            Controls::Grid::SetColumnSpan(labels, 1);
+        } catch (const hresult_error&) {
+            view.Child(nullptr);
+            text.Text(reading);
+            Controls::Grid::SetColumnSpan(labels, 2);
+        }
+        Automation::AutomationProperties::SetName(text, reading);
+        card.Tag(box_value(key));
+    }
+    card.Visibility(Xaml::Visibility::Visible);
+}
+
 Controls::Border CreateOutputFormatCard(
     const Controls::Border& card, const std::vector<Controls::TextBlock>& nativeText) {
     Controls::TextBlock formatTitle;
@@ -2253,9 +2369,73 @@ Controls::Border CreateOutputFormatCard(
     formatLabels.VerticalAlignment(Xaml::VerticalAlignment::Center);
     formatLabels.Children().Append(formatTitle);
     formatLabels.Children().Append(formatText);
-    auto formatCard = CreateSettingsCard(card, L"AMExclusiveOutputFormatCard", formatLabels);
+    Controls::ColumnDefinition displayColumn;
+    displayColumn.Width({2.5, Xaml::GridUnitType::Star});
+    displayColumn.MaxWidth(360);
+    Controls::ColumnDefinition labelColumn;
+    labelColumn.Width({1, Xaml::GridUnitType::Star});
+    Controls::Grid grid;
+    grid.ColumnDefinitions().Append(labelColumn);
+    grid.ColumnDefinitions().Append(displayColumn);
+    formatLabels.Margin({0, 0, 16, 0});
+    grid.Children().Append(formatLabels);
+    const auto display = FitDisplay(Xaml::HorizontalAlignment::Right);
+    Controls::Grid::SetColumn(display, 1);
+    grid.Children().Append(display);
+    const auto formatCard = CreateSettingsCard(card, L"AMExclusiveOutputFormatCard", grid);
+    formatCard.Padding({16, 11, 16, 11});
+    formatCard.MinHeight(68); // One 44-DIP tube row plus vertical padding and borders.
     ApplyOutputFormatStatus(formatCard);
     return formatCard;
+}
+
+void SetBrandLogo(const Controls::Image& logo) {
+    try {
+        Media::Imaging::SvgImageSource source;
+        const bool dark = logo.ActualTheme() == Xaml::ElementTheme::Dark;
+        source.SetSourceAsync(OpenUiAsset(dark ? L"AME_LOGO_DARK" : L"AME_LOGO"));
+        logo.Source(source);
+        logo.Visibility(Xaml::Visibility::Visible);
+    } catch (const hresult_error&) {
+        logo.Visibility(Xaml::Visibility::Collapsed);
+    }
+}
+
+Controls::Border CreateBrandCard(const Controls::Border& formatCard) {
+    Controls::StackPanel content;
+    content.Orientation(Controls::Orientation::Horizontal);
+    content.Spacing(12);
+    Controls::Image logo;
+    logo.Width(96);
+    logo.Height(28.8);
+    logo.Margin({-17, 0, -17, 0}); // Trim the SVG's transparent side bearings.
+    SetBrandLogo(logo);
+    logo.ActualThemeChanged([](const Xaml::FrameworkElement& sender, auto&&) {
+        SetBrandLogo(sender.as<Controls::Image>());
+    });
+    content.Children().Append(logo);
+    Controls::TextBlock title;
+    title.Text(L"AMExclusive 1.93 Nocturne");
+    title.VerticalAlignment(Xaml::VerticalAlignment::Center);
+    content.Children().Append(title);
+    const auto view = FitDisplay(Xaml::HorizontalAlignment::Center);
+    view.Child(content);
+    auto brand = CreateSettingsCard(formatCard, L"AMExclusiveBrandCard", view);
+    // ActualHeight does not notify a WinUI binding. Also reset the height when playback hides the card.
+    const auto matchHeight = [weakBrand = make_weak(brand)](const Windows::Foundation::IInspectable& sender, auto&&) {
+        try {
+            if (auto target = weakBrand.get()) {
+                const auto format = sender.as<Controls::Border>();
+                target.Height(format.Visibility() == Xaml::Visibility::Visible ? format.ActualHeight() : format.MinHeight());
+            }
+        } catch (const hresult_error&) {
+            // A detached page may already be closing.
+        }
+    };
+    formatCard.SizeChanged(matchHeight);
+    formatCard.RegisterPropertyChangedCallback(Xaml::UIElement::VisibilityProperty(), matchHeight);
+    brand.IsHitTestVisible(false);
+    return brand;
 }
 
 bool AttachOrRefreshToggle(const Xaml::DependencyObject& page) {
@@ -2583,17 +2763,23 @@ bool AttachOrRefreshToggle(const Xaml::DependencyObject& page) {
         auto [deviceCard, deviceBox] = CreateOutputDeviceCard(card, nativeText);
         auto [resamplingCard, resamplingToggle] = CreateResamplingCard(card, toggle, nativeText);
         auto formatCard = CreateOutputFormatCard(card, nativeText);
+        auto brandCard = CreateBrandCard(formatCard);
+        // Only the first card starts a new section. Siblings already copied the native 4-DIP row gap.
+        card.Margin({0, 24, 0, 0});
         // Construct all cards before publishing any. If an append fails, only
         // remove this batch, so the next readiness callback can retry cleanly.
         const Xaml::UIElement cards[]{card, deviceCard, bufferCard, override16, override24, resamplingCard, formatCard};
         auto children = target.Children();
         try {
             for (const auto& item : cards) children.Append(item);
+            children.Append(brandCard);
         } catch (...) {
-            for (const auto& item : cards) {
+            const auto removeCard = [&](const Xaml::UIElement& item) {
                 std::uint32_t index{};
                 if (children.IndexOf(item, index)) children.RemoveAt(index);
-            }
+            };
+            for (const auto& item : cards) removeCard(item);
+            removeCard(brandCard);
             throw;
         }
 
