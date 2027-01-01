@@ -101,7 +101,7 @@ HRESULT ProbeOutputOverride(const Message& status, std::uint16_t bits, std::uint
     if (FAILED(hr)) return hr;
     ComPtr<IMMDevice> device;
     const bool active = status.state == RuntimeState::Active;
-    if (active && status.endpointId[0]) {
+    if (status.endpointId[0]) {
         if (status.endpointId[kEndpointIdChars - 1]) return E_INVALIDARG;
         hr = enumerator->GetDevice(status.endpointId, &device);
     } else {
@@ -113,12 +113,18 @@ HRESULT ProbeOutputOverride(const Message& status, std::uint16_t bits, std::uint
                           reinterpret_cast<void**>(client.GetAddressOf()));
     if (FAILED(hr)) return hr;
 
-    // With no song rate, require at least one supported rate. Opening an
-    // actual stream always probes again at its own sample rate.
+    // The active rate may belong to the previous device. Match the sink's
+    // fixed-depth policy: conversion can change the rate, never the PCM tuple.
     const auto rate = active ? status.activeSampleRate : 0u;
-    const auto rates = SelectOutputSampleRates(rate ? rate : 44100u, !rate);
-    const auto tuple = ammod::audio::kOutputOverrides[code].format;
     const bool compatible = status.allowResampling != 0;
+    std::uint32_t hint{};
+    if (compatible) {
+        WAVEFORMATEX* mix{};
+        if (SUCCEEDED(client->GetMixFormat(&mix)) && mix) hint = mix->nSamplesPerSec;
+        CoTaskMemFree(mix);
+    }
+    const auto rates = SelectOutputSampleRates(rate ? rate : 44100u, !rate || compatible, hint);
+    const auto tuple = ammod::audio::kOutputOverrides[code].format;
     HRESULT result = AUDCLNT_E_UNSUPPORTED_FORMAT;
     for (std::size_t i = 0; i < rates.count; ++i) {
         const PcmFormat format{rates.values[i], 2, tuple.validBits, tuple.containerBits,
@@ -134,10 +140,46 @@ HRESULT ProbeOutputOverride(const Message& status, std::uint16_t bits, std::uint
     return result;
 }
 
+bool ValidOutputDevice(const wchar_t* id) {
+    // Keep the opaque endpoint ID on a single INI line. Reject truncated IPC.
+    const auto size = wcsnlen_s(id, kEndpointIdChars);
+    return size < kEndpointIdChars && !wcspbrk(id, L"\r\n\"") &&
+        (!size || (id[0] != L' ' && id[size - 1] != L' '));
+}
+
+std::wstring ReadOutputDevice() {
+    wchar_t id[kEndpointIdChars + 1]{};
+    GetPrivateProfileStringW(L"mod", L"output_device", L"", id,
+        static_cast<DWORD>(std::size(id)), BrokerIniPath().c_str());
+    return ValidOutputDevice(id) ? id : L"";
+}
+
+HRESULT WriteOutputDevice(const wchar_t* id) {
+    if (!ValidOutputDevice(id)) return E_INVALIDARG;
+    const auto path = BrokerIniPath();
+    const auto previous = ReadOutputDevice();
+    const auto write = [&](const wchar_t* value) {
+        if (!WritePrivateProfileStringW(L"mod", L"output_device", value, path.c_str())) return false;
+        (void)WritePrivateProfileStringW(nullptr, nullptr, nullptr, path.c_str());
+        return true;
+    };
+    if (!write(id)) {
+        const auto error = GetLastError();
+        return HRESULT_FROM_WIN32(error ? error : ERROR_WRITE_FAULT);
+    }
+    if (ReadOutputDevice() == id) return S_OK;
+    // The profile API can normalize a value even after a successful write.
+    // A rejected selection must not reappear on the next Broker launch.
+    if (!write(previous.c_str()) || ReadOutputDevice() != previous)
+        return HRESULT_FROM_WIN32(ERROR_CANTWRITE);
+    return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+}
+
 struct Client {
     HANDLE pipe{};
     Role role{Role::Unknown};
     DWORD pid{};
+    std::uint16_t minor{kProtocolMinor};
 };
 
 std::mutex g_mutex;
@@ -146,6 +188,8 @@ std::atomic<bool> g_shutdown{};
 std::atomic<std::uint64_t> g_lastErrorDialogSignature{};
 std::vector<Client> g_clients;
 HANDLE g_authoritativeAgentPipe{INVALID_HANDLE_VALUE};
+std::wstring g_playingEndpoint; // Agent's last bound selection, independent of the saved ID.
+bool g_agentStatusPending{}; // Under g_mutex. Retry only the latest complete status.
 Message g_status = [] {
     auto message = NewMessage(MessageType::StatusChanged, Role::Broker);
     message.state = RuntimeState::Off;
@@ -153,7 +197,7 @@ Message g_status = [] {
 }();
 
 void Log(const std::wstring& text);
-void Broadcast(const Message& message, HANDLE source);
+void Broadcast(const Message& message, HANDLE source, const Message* deviceResult = nullptr);
 std::vector<DWORD> FindProcesses(const wchar_t* executableName);
 
 bool UseChineseUi() noexcept {
@@ -280,8 +324,8 @@ void ShowErrorDialogAsync(ErrorCategory error, HRESULT result,
                              : L"The playback device changed or is unavailable.";
             break;
         case ErrorCategory::EndpointUnavailable:
-            reason = chinese ? L"当前默认播放设备不可用。"
-                             : L"The current default playback device is unavailable.";
+            reason = chinese ? L"所选播放设备不可用。"
+                             : L"The selected playback device is unavailable.";
             break;
         case ErrorCategory::AudioServiceUnavailable:
             reason = chinese ? L"Windows 音频服务当前不可用。"
@@ -789,6 +833,7 @@ void RemoveClient(HANDLE pipe) {
         std::erase_if(g_clients, [pipe](const Client& client) { return client.pipe == pipe; });
         if (removedRole == Role::Agent && pipe == g_authoritativeAgentPipe) {
             g_authoritativeAgentPipe = INVALID_HANDLE_VALUE;
+            g_agentStatusPending = false;
             {
                 CoCreateGuid(&g_status.requestId);
                 const bool failedWhileRunning = g_status.enabledIntent &&
@@ -820,7 +865,7 @@ std::vector<std::pair<HANDLE, DWORD>> SnapshotTargets(HANDLE source) {
     std::vector<std::pair<HANDLE, DWORD>> targets;
     std::lock_guard lock(g_mutex);
     auto append = [&](const Client& client) {
-        if (client.role == Role::Agent && client.pipe != g_authoritativeAgentPipe) return;
+        if (client.role == Role::Agent) return; // Sent in order below.
         HANDLE duplicate{};
         if (DuplicateHandle(GetCurrentProcess(), client.pipe, GetCurrentProcess(), &duplicate,
                             0, FALSE, DUPLICATE_SAME_ACCESS)) {
@@ -834,7 +879,13 @@ std::vector<std::pair<HANDLE, DWORD>> SnapshotTargets(HANDLE source) {
     return targets;
 }
 
-void Broadcast(const Message& message, HANDLE source = nullptr) {
+// The server end is PIPE_NOWAIT. A full pipe cannot hold up playback or
+// settings. Coalesce failed writes into the Broker's current snapshot.
+void SendAgentStatusLocked() {
+    g_agentStatusPending = !WriteMessage(g_authoritativeAgentPipe, g_status);
+}
+
+void Broadcast(const Message& message, HANDLE source, const Message* deviceResult) {
     auto targets = SnapshotTargets(source);
     for (std::size_t index = 0; index < targets.size(); ++index) {
         const auto [pipe, pid] = targets[index];
@@ -854,14 +905,39 @@ void Broadcast(const Message& message, HANDLE source = nullptr) {
             }).detach();
         }
     }
-}
 
-void BroadcastToRole(const Message& message, Role role) {
-    std::vector<std::pair<HANDLE, DWORD>> targets;
+    // Send all four preferences through the same ordered path. An echo
+    // acknowledges staging only. It never delays the next UI command.
+    Message reply{};
+    if (deviceResult) reply = *deviceResult;
     {
         std::lock_guard lock(g_mutex);
         for (const auto& client : g_clients) {
-            if (client.role != role) continue;
+            if (client.role != Role::Agent || client.pipe != g_authoritativeAgentPipe) continue;
+            SendAgentStatusLocked();
+            if (!deviceResult) return;
+            const bool echo = g_status.enabledIntent && client.minor >= 5 && reply.uiPid;
+            if (client.minor < 4)
+                reply.hresult = HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH);
+            else if (g_status.enabledIntent && g_agentStatusPending)
+                reply.hresult = HRESULT_FROM_WIN32(ERROR_BROKEN_PIPE);
+            else if (echo) {
+                if (WriteMessage(client.pipe, reply)) return;
+                reply.hresult = HRESULT_FROM_WIN32(ERROR_BROKEN_PIPE);
+            }
+            break;
+        }
+    }
+    if (deviceResult) WriteMessage(source, reply);
+}
+
+void BroadcastToRole(const Message& message, Role role, DWORD targetPid = 0) {
+    std::vector<std::pair<HANDLE, DWORD>> targets;
+    {
+        std::lock_guard lock(g_mutex);
+        if (role == Role::Agent && g_agentStatusPending) SendAgentStatusLocked();
+        for (const auto& client : g_clients) {
+            if (client.role != role || (targetPid && client.pid != targetPid)) continue;
             if (role == Role::Agent && client.pipe != g_authoritativeAgentPipe) continue;
             HANDLE duplicate{};
             if (DuplicateHandle(GetCurrentProcess(), client.pipe, GetCurrentProcess(), &duplicate,
@@ -890,6 +966,13 @@ void PublishStatus(HANDLE source) {
     Broadcast(status, source);
 }
 
+// Caller holds g_mutex. Never use the playing device's sample rate to
+// reject a format on a different device. The sink checks the actual song.
+std::uint32_t OverrideRateLocked() {
+    return g_status.state == RuntimeState::Active && g_playingEndpoint == g_status.endpointId
+        ? g_status.activeSampleRate : 0;
+}
+
 void HandleOutputOverride(const Message& incoming, HANDLE source) {
     if (incoming.role != Role::Ui && incoming.role != Role::Controller) return;
     Message status{};
@@ -899,13 +982,15 @@ void HandleOutputOverride(const Message& incoming, HANDLE source) {
                 return client.pipe == source && client.role == incoming.role && client.pid == incoming.senderPid;
             })) return;
         status = g_status;
+        status.activeSampleRate = OverrideRateLocked();
     }
 
     const std::uint16_t bits = incoming.type == MessageType::SetOutputOverride16 ? 16 : 24;
     const auto code = bits == 16 ? incoming.outputOverrides.for16 : incoming.outputOverrides.for24;
     auto reply = NewMessage(MessageType::OutputOverrideResult, Role::Broker);
     reply.requestId = incoming.requestId;
-    if (status.state == RuntimeState::Active) reply.activeSampleRate = status.activeSampleRate;
+    if (status.state == RuntimeState::Active && !status.allowResampling)
+        reply.activeSampleRate = status.activeSampleRate;
     if (!ammod::audio::IsOutputOverrideValid(bits, code)) {
         reply.hresult = E_INVALIDARG;
     } else if (code) {
@@ -921,8 +1006,8 @@ void HandleOutputOverride(const Message& incoming, HANDLE source) {
         const bool active = status.state == RuntimeState::Active;
         if (code && (active != (g_status.state == RuntimeState::Active) ||
             g_status.allowResampling != status.allowResampling ||
-            (active && (g_status.activeSampleRate != status.activeSampleRate ||
-                wcsncmp(g_status.endpointId, status.endpointId, kEndpointIdChars) != 0)))) {
+            wcsncmp(g_status.endpointId, status.endpointId, kEndpointIdChars) != 0 ||
+            OverrideRateLocked() != status.activeSampleRate)) {
             reply.hresult = HRESULT_FROM_WIN32(ERROR_RETRY);
         } else if (!WriteOutputOverride(bits, code)) {
             reply.hresult = HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
@@ -944,24 +1029,30 @@ void HandleMessage(const Message& incoming, HANDLE source) {
         HandleOutputOverride(incoming, source);
         return;
     }
-    if (incoming.type == MessageType::TransportIntent &&
-        (incoming.role == Role::Ui || incoming.role == Role::Controller)) {
-        {
-            std::lock_guard lock(g_mutex);
-            if (std::none_of(g_clients.begin(), g_clients.end(), [&](const Client& client) {
-                    return client.pipe == source && client.role == incoming.role && client.pid == incoming.senderPid;
-                })) return;
-        }
-        BroadcastToRole(incoming, Role::Agent);
-        return;
-    }
     Message status{};
+    Message deviceResult{};
     bool showError = false;
     {
-        std::lock_guard lock(g_mutex);
+        std::unique_lock lock(g_mutex);
         if (std::none_of(g_clients.begin(), g_clients.end(), [&](const Client& client) {
                 return client.pipe == source && client.role == incoming.role && client.pid == incoming.senderPid;
             })) return;
+        if (incoming.type == MessageType::OutputDeviceResult && incoming.role == Role::Agent) {
+            // A receipt echoes the UI request ID, not the playback intent token.
+            if (!incoming.uiPid || source != g_authoritativeAgentPipe) return;
+            lock.unlock();
+            auto reply = incoming;
+            reply.role = Role::Broker;
+            reply.senderPid = GetCurrentProcessId();
+            BroadcastToRole(reply, Role::Ui, reply.uiPid);
+            return;
+        }
+        if (incoming.type == MessageType::TransportIntent &&
+            (incoming.role == Role::Ui || incoming.role == Role::Controller)) {
+            lock.unlock();
+            BroadcastToRole(incoming, Role::Agent);
+            return;
+        }
         const auto intentToken = g_status.requestId;
         if (incoming.role == Role::Agent &&
             (source != g_authoritativeAgentPipe || incoming.minor < 2 ||
@@ -998,6 +1089,21 @@ void HandleMessage(const Message& incoming, HANDLE source) {
                         std::to_wstring(GetLastError()));
                 }
             }
+        } else if (incoming.type == MessageType::SetOutputDevice &&
+                   (incoming.role == Role::Ui || incoming.role == Role::Controller)) {
+            deviceResult = NewMessage(MessageType::OutputDeviceResult, Role::Broker);
+            deviceResult.requestId = incoming.requestId;
+            if (incoming.role == Role::Ui && incoming.minor >= 5) deviceResult.uiPid = incoming.senderPid;
+            deviceResult.hresult = WriteOutputDevice(incoming.endpointId);
+            if (FAILED(deviceResult.hresult)) {
+                lock.unlock();
+                Log(L"output device persistence failed");
+                WriteMessage(source, deviceResult);
+                return;
+            }
+            deviceResult.generation = ++g_status.generation;
+            wcscpy_s(g_status.endpointId, incoming.endpointId);
+            Log(L"output device persisted");
         } else if (incoming.type == MessageType::SetAllowResampling &&
                    (incoming.role == Role::Ui || incoming.role == Role::Controller)) {
             if (incoming.allowResampling <= 1) {
@@ -1011,55 +1117,26 @@ void HandleMessage(const Message& incoming, HANDLE source) {
                         std::to_wstring(GetLastError()));
                 }
             }
-        } else if (incoming.type == MessageType::StatusChanged && incoming.role == Role::Agent) {
-            const auto generation = std::max(g_status.generation + 1, incoming.generation);
-            const auto persistedIntent = g_status.enabledIntent;
-            const auto persistedHardwareBufferMs = g_status.hardwareBufferMs;
-            const auto persistedAllowResampling = g_status.allowResampling;
-            const auto persistedOverrides = g_status.outputOverrides;
+        } else if (incoming.role == Role::Agent &&
+                   (incoming.type == MessageType::StatusChanged || incoming.type == MessageType::AttemptFailed)) {
+            // The Agent reports playback state. Only the Broker owns the saved
+            // preferences, including an empty ID when following Windows.
+            const auto previous = g_status;
             g_status = incoming;
             g_status.minor = kProtocolMinor;
-            g_status.outputOverrides = persistedOverrides;
             g_status.type = MessageType::StatusChanged;
             g_status.role = Role::Broker;
-            g_status.generation = generation;
-            // Agent lifecycle/status events describe the current processing
-            // phase; they do not represent a user toggle. Preserve the
-            // broker-owned intent so an Agent event cannot erase the user's
-            // persisted exclusive request.
-            if (incoming.role == Role::Agent) {
-                g_status.enabledIntent = persistedIntent;
-                g_status.hardwareBufferMs = persistedHardwareBufferMs;
-                g_status.allowResampling = persistedAllowResampling;
-                if (persistedIntent && incoming.state == RuntimeState::Off) {
-                    g_status.state = RuntimeState::WaitingForStream;
-                }
-            }
-        } else if (incoming.type == MessageType::AttemptFailed && incoming.role == Role::Agent) {
-            const auto generation = std::max(g_status.generation + 1, incoming.generation);
-            const auto persistedIntent = g_status.enabledIntent;
-            const auto persistedHardwareBufferMs = g_status.hardwareBufferMs;
-            const auto persistedAllowResampling = g_status.allowResampling;
-            const auto persistedOverrides = g_status.outputOverrides;
-            g_status = incoming;
-            g_status.minor = kProtocolMinor;
-            g_status.outputOverrides = persistedOverrides;
-            g_status.type = MessageType::StatusChanged;
-            g_status.role = Role::Broker;
-            g_status.generation = generation;
-            g_status.hardwareBufferMs = persistedHardwareBufferMs;
-            g_status.allowResampling = persistedAllowResampling;
-            if (persistedIntent) {
-                // Retire the failed attempt, not the user's AME preference.
-                // The Agent receives this status and arms a fresh generation
-                // for the next naturally opened song.
-                g_status.enabledIntent = persistedIntent;
+            g_status.generation = std::max(previous.generation + 1, incoming.generation);
+            g_status.enabledIntent = previous.enabledIntent;
+            g_status.hardwareBufferMs = previous.hardwareBufferMs;
+            g_status.allowResampling = previous.allowResampling;
+            g_status.outputOverrides = previous.outputOverrides;
+            if (incoming.state == RuntimeState::Active)
+                g_playingEndpoint.assign(incoming.endpointId, wcsnlen_s(incoming.endpointId, kEndpointIdChars));
+            wcscpy_s(g_status.endpointId, previous.endpointId);
+            showError = previous.enabledIntent && incoming.type == MessageType::AttemptFailed;
+            if (showError || (previous.enabledIntent && incoming.state == RuntimeState::Off))
                 g_status.state = RuntimeState::WaitingForStream;
-                showError = true;
-            } else {
-                g_status.enabledIntent = 0;
-                g_status.state = RuntimeState::Off;
-            }
         } else {
             return;
         }
@@ -1078,7 +1155,7 @@ void HandleMessage(const Message& incoming, HANDLE source) {
         GetSystemTimeAsFileTime(&g_status.timestampUtc);
         status = g_status;
     }
-    Broadcast(status, source);
+    Broadcast(status, source, incoming.type == MessageType::SetOutputDevice ? &deviceResult : nullptr);
     if (showError) ShowErrorDialogAsync(status.error, status.hresult, status.generation);
 }
 
@@ -1089,6 +1166,7 @@ std::vector<HANDLE> BeginAgentConnectionLocked(HANDLE pipe) {
     for (const auto& client : g_clients)
         if (client.role == Role::Agent && client.pipe != pipe) superseded.push_back(client.pipe);
     g_authoritativeAgentPipe = pipe;
+    g_agentStatusPending = false;
     CoCreateGuid(&g_status.requestId);
     ++g_status.generation;
     g_status.state = g_status.enabledIntent ? RuntimeState::WaitingForStream : RuntimeState::Off;
@@ -1138,7 +1216,7 @@ void ClientThread(HANDLE pipe) {
             supersededAgents = BeginAgentConnectionLocked(pipe);
             publishAgentBoundary = true;
         }
-        g_clients.push_back({pipe, hello.role, hello.senderPid});
+        g_clients.push_back({pipe, hello.role, hello.senderPid, hello.minor});
         initialStatus = g_status;
     }
     for (HANDLE retired : supersededAgents) DisconnectNamedPipe(retired);
@@ -1157,8 +1235,12 @@ void ClientThread(HANDLE pipe) {
     Message incoming{};
     for (;;) {
         if (!ReadMessageTimeout(pipe, incoming, 250)) {
-            if (GetLastError() == ERROR_TIMEOUT) continue;
-            break;
+            if (GetLastError() != ERROR_TIMEOUT) break;
+            if (hello.role == Role::Agent) {
+                std::lock_guard lock(g_mutex);
+                if (pipe == g_authoritativeAgentPipe && g_agentStatusPending) SendAgentStatusLocked();
+            }
+            continue;
         }
         if (incoming.type == MessageType::Goodbye) break;
         if (incoming.type == MessageType::GetStatus) PublishStatus(pipe);
@@ -1187,6 +1269,7 @@ int wmain() {
     GetPrivateProfileStringW(L"mod", L"mode", L"probe", savedMode,
         static_cast<DWORD>(std::size(savedMode)), BrokerIniPath().c_str());
     g_status.enabledIntent = _wcsicmp(savedMode, L"exclusive") == 0 ? 1 : 0;
+    wcscpy_s(g_status.endpointId, ReadOutputDevice().c_str());
     g_status.hardwareBufferMs = ReadHardwareBufferMs();
     g_status.allowResampling = ReadAllowResampling() ? 1 : 0;
     g_status.outputOverrides = {ReadOutputOverride(16), ReadOutputOverride(24)};
